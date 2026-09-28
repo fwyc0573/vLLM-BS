@@ -432,6 +432,7 @@ class EngineCore:
 
     def shutdown(self):
         frontier_trace.write_cpu_probe_log()
+        frontier_trace.write_kv_save_probe_log()
         self.structured_output_manager.clear_backend()
         if self.model_executor:
             self.model_executor.shutdown()

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -17,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.p2p.p2p_nccl_engine import (
 from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import init_logger
 from vllm.utils import get_ip
+from vllm.v1 import frontier_trace
 from vllm.v1.attention.backends.mla.common import MLACommonMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.utils import record_function_or_nullcontext
@@ -318,21 +320,47 @@ class P2pNcclConnector(KVConnectorBase_V1):
                 remote_port_offset = peer_rank * world_size + self._rank
                 remote_address = base_ip + ":" + str(int(self.config.kv_port) + remote_port_offset)
 
+            start = time.perf_counter()
+            if (frontier_trace.KV_SAVE_DEVICE_BLOCK_IDS
+                    and request.block_ids.is_cpu):
+                # First layer of the request in this step; later layers reuse
+                # the device copy.
+                request.block_ids = request.block_ids.pin_memory().to(
+                    kv_layer.device, non_blocking=True)
             kv_cache = extract_kv_from_layer(kv_layer, request.block_ids)
+            extract_end = time.perf_counter()
             if self._frontier_kv_transfer_logger is not None:
                 self._frontier_kv_transfer_logger.log_producer_layer_send_start(
                     request_id=request_id,
                     layer_name=layer_name,
                     remote_address=remote_address,
                 )
+            log_end = time.perf_counter()
             with record_function_or_nullcontext("kv_p2p_send"):
                 self.p2p_nccl_engine.send_tensor(request_id + "#" + layer_name,
                                                  kv_cache, remote_address)
+            if frontier_trace.KV_SAVE_PROBE_ENABLED:
+                frontier_trace.record_kv_save_probe({
+                    "event": "layer_save",
+                    "tensor_id": request_id + "#" + layer_name,
+                    "start": start,
+                    "extract_end": extract_end,
+                    "log_end": log_end,
+                    "queue_end": time.perf_counter(),
+                    "nbytes": kv_cache.element_size() * kv_cache.numel(),
+                })
 
     def wait_for_save(self):
         if self.is_producer:
             assert self.p2p_nccl_engine is not None
+            start = time.perf_counter()
             self.p2p_nccl_engine.wait_for_sent()
+            if frontier_trace.KV_SAVE_PROBE_ENABLED:
+                frontier_trace.record_kv_save_probe({
+                    "event": "wait_for_save",
+                    "start": start,
+                    "end": time.perf_counter(),
+                })
 
     def get_finished(
             self, finished_req_ids: set[str],

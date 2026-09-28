@@ -21,6 +21,7 @@ from vllm.distributed.device_communicators.pynccl_wrapper import (
 from vllm.distributed.kv_transfer.kv_connector.v1.p2p.tensor_memory_pool import (  # noqa: E501
     TensorMemoryPool)
 from vllm.utils import current_stream, get_ip
+from vllm.v1 import frontier_trace
 
 logger = logging.getLogger(__name__)
 
@@ -428,6 +429,7 @@ class P2pNcclEngine:
     def send_sync(self, item: SendQueueItem) -> bool:
         if item.remote_address is None:
             return False
+        start = time.perf_counter()
         if item.remote_address not in self.socks:
             self.create_connect(item.remote_address)
 
@@ -453,8 +455,17 @@ class P2pNcclEngine:
                 tensor.element_size() * tensor.numel() / 1024**3,
                 response.decode())
             return False
+        handshake_end = time.perf_counter()
 
         self.send(comm, tensor.to(self.device), rank ^ 1, self.send_stream)
+        if frontier_trace.KV_SAVE_PROBE_ENABLED:
+            frontier_trace.record_kv_save_probe({
+                "event": "send",
+                "tensor_id": item.tensor_id,
+                "start": start,
+                "handshake_end": handshake_end,
+                "end": time.perf_counter(),
+            })
 
         if self.send_type == "PUT_ASYNC":
             self.have_sent_tensor_id(item.tensor_id)

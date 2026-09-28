@@ -161,6 +161,39 @@ def write_cpu_probe_log() -> None:
             file.write(json.dumps(record) + "\n")
 
 
+# KV-save probe (diagnostic). The producer's P2pNcclConnector stamps, with the
+# CPU probe's time.perf_counter clock, each layer's KV save of each request in
+# the model runner, each queued send in the engine's send thread, and each
+# wait_for_save. The records stay in memory and the engine core writes them
+# from EngineCore.shutdown, after the CPU probe log.
+_KV_SAVE_PROBE_LOG_PATH = os.environ.get(
+    "VLLM_FRONTIER_KV_SAVE_PROBE_LOG_PATH", "")
+KV_SAVE_PROBE_ENABLED = bool(_KV_SAVE_PROBE_LOG_PATH)
+# Diagnostic variant: the connector copies each request's block ids to the
+# device once, pinned and non-blocking, so extracting a layer's KV no longer
+# copies a pageable CPU index, which synchronizes the compute stream.
+KV_SAVE_DEVICE_BLOCK_IDS = os.environ.get(
+    "VLLM_FRONTIER_KV_SAVE_DEVICE_BLOCK_IDS", "0") == "1"
+_kv_save_probe_records: list[dict[str, Any]] = []
+
+
+def record_kv_save_probe(record: dict[str, Any]) -> None:
+    # The model runner and the send thread both append; list.append holds the
+    # GIL.
+    _kv_save_probe_records.append(record)
+
+
+def write_kv_save_probe_log() -> None:
+    if not KV_SAVE_PROBE_ENABLED:
+        return
+    log_dir = os.path.dirname(_KV_SAVE_PROBE_LOG_PATH)
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+    with open(_KV_SAVE_PROBE_LOG_PATH, "w", encoding="utf-8") as file:
+        for record in _kv_save_probe_records:
+            file.write(json.dumps(record) + "\n")
+
+
 @contextmanager
 def disable_for_warmup():
     if not _SKIP_WARMUP:
