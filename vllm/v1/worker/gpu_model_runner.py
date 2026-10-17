@@ -153,6 +153,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
+from vllm.v1.frontier_trace import FrontierTrace
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     ChunkedLocalAttentionSpec,
@@ -500,6 +501,9 @@ class ExecuteModelState(NamedTuple):
 class GPUModelRunner(
     LoRAModelRunnerMixin, KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin
 ):
+    # Shared worker recorder; the runner does not create or close it.
+    frontier_trace = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -4328,6 +4332,10 @@ class GPUModelRunner(
             deferred_state_corrections_fn = self._update_states(scheduler_output)
 
             if has_ec_transfer() and not get_ec_transfer().is_consumer:
+                if self.frontier_trace is not None:
+                    FrontierTrace.record_runner_skip(
+                        self, scheduler_output, "ec_early_return"
+                    )
                 with self.maybe_get_ec_connector_output(
                     scheduler_output,
                     encoder_cache=self.encoder_cache,
@@ -4336,6 +4344,10 @@ class GPUModelRunner(
                     return make_empty_encoder_model_runner_output(scheduler_output)
 
             if not num_scheduled_tokens:
+                if self.frontier_trace is not None:
+                    FrontierTrace.record_runner_skip(
+                        self, scheduler_output, "zero_tokens"
+                    )
                 if (
                     self.parallel_config.distributed_executor_backend
                     == "external_launcher"
@@ -4367,6 +4379,10 @@ class GPUModelRunner(
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
 
+            if self.frontier_trace is not None:
+                FrontierTrace.record_runner_batch(
+                    self, scheduler_output, deferred_state_corrections_fn
+                )
             logits_indices, spec_decode_metadata, max_num_sampled_tokens = (
                 self._prepare_inputs(scheduler_output, num_scheduled_tokens_np)
             )
@@ -4531,6 +4547,11 @@ class GPUModelRunner(
         has_encoder_input = (
             self.model_config.is_encoder_decoder and num_encoder_reqs > 0
         )
+        if self.frontier_trace is not None:
+            FrontierTrace.record_runner_dispatch(
+                self, scheduler_output, cudagraph_mode, batch_desc,
+                num_reqs_padded, should_ubatch, has_encoder_input,
+            )
 
         # Run the model.
         # Use persistent buffers for CUDA graphs.

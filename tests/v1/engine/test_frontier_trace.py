@@ -108,6 +108,65 @@ class TestFrontierTrace(unittest.TestCase):
         footer = json.loads(trace.path.read_text().splitlines()[-1])
         self.assertEqual(footer["native_call_error_count"], 1)
 
+    def test_runner_host_phase_and_dispatch_do_not_claim_graph_execution(self):
+        trace = self.worker_trace()
+        runner = SimpleNamespace(frontier_trace=trace, use_async_spec_decode=False,
+            input_batch=SimpleNamespace(num_reqs=3, req_ids=["p", "d", "m"],
+                num_prompt_tokens=[8, 8, 8], num_computed_tokens_cpu=[3, 8, 7],
+                prev_req_id_to_index=None))
+        parent = SimpleNamespace(frontier_step_id="current",
+            total_num_scheduled_tokens=7, num_scheduled_tokens={"p": 3, "d": 2, "m": 2})
+        module.FrontierTrace.record_runner_batch(runner, parent, None)
+        descriptor = SimpleNamespace(num_tokens=8, num_reqs=None, uniform=False,
+                                    has_lora=False, num_active_loras=0)
+        module.FrontierTrace.record_runner_dispatch(
+            runner, parent, SimpleNamespace(name="PIECEWISE"), descriptor, 3, False,
+            False)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual(rows[1]["step_id"], "current")
+        self.assertEqual([r["phase"] for r in rows[1]["requests"]],
+                         ["prefill", "decode", "mixed"])
+        self.assertEqual([(r["prefill_input_tokens"], r["decode_input_tokens"])
+                          for r in rows[1]["requests"]], [(3, 0), (0, 2), (1, 1)])
+        self.assertEqual((rows[2]["cudagraph_mode"], rows[2]["num_tokens_padded"],
+                          rows[2]["graph_execution"]), ("PIECEWISE", 8, "unknown"))
+
+    def test_runner_clean_reads_nothing_and_pending_phase_stays_unknown(self):
+        cls = module.FrontierTrace
+        clean = SimpleNamespace(frontier_trace=None)
+        cls.record_runner_batch(clean, object(), object())
+        cls.record_runner_dispatch(clean, object(), object(), object(), 0, False, False)
+        cls.record_runner_skip(clean, object(), "zero_tokens")
+        trace = self.worker_trace()
+        parent = SimpleNamespace(frontier_step_id="current",
+            total_num_scheduled_tokens=1, num_scheduled_tokens={"r": 1})
+        runner = SimpleNamespace(frontier_trace=trace, use_async_spec_decode=False,
+            input_batch=SimpleNamespace(req_ids=["r"]))
+        cls.record_runner_batch(runner, parent, lambda: self.fail("must not correct"))
+        runner.use_async_spec_decode = True
+        runner.input_batch.prev_req_id_to_index = {"r": 0}
+        cls.record_runner_batch(runner, parent, None)
+        cls.record_runner_skip(runner, parent, "zero_tokens")
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual([r["phase_unknown_reason"] for r in rows[1:3]],
+                         ["deferred_state_corrections", "gpu_corrected_indices"])
+        self.assertTrue(all(r["requests"][0]["phase"] == "unknown"
+                            for r in rows[1:3]))
+        self.assertNotIn("cudagraph_mode", rows[3])
+
+    def test_runner_missing_parent_and_observer_failure_leave_native_flow_intact(self):
+        trace = self.worker_trace()
+        runner = SimpleNamespace(frontier_trace=trace)
+        parent = SimpleNamespace(frontier_step_id=None, total_num_scheduled_tokens=0)
+        module.FrontierTrace.record_runner_skip(runner, parent, "zero_tokens")
+        module.FrontierTrace.record_runner_batch(runner, parent, None)
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual(footer["observer_error"], "AttributeError")
+        self.assertTrue(footer["host_evidence_incomplete"])
+
     def test_capacity_drop_keeps_pending_host_scope_and_native_result(self):
         trace = self.worker_trace()
         trace.capacity = 1

@@ -438,6 +438,7 @@ class Worker(WorkerBase):
             )
 
             self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
+            self.model_runner.frontier_trace = self.frontier_trace
 
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.

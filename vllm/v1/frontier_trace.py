@@ -39,6 +39,8 @@ class FrontierTrace:
                     observed["ep"] = groups.get_ep_group()
                 trace.manifest.update(
                     coverage="worker_host_transport_only", run_verified=False,
+                    runner_graph_execution=(
+                        "zero_token_dummy_v2_capture_replay_unverified"),
                     global_rank=world.rank, observed_ranks=[world.rank],
                     world_ranks=list(world.ranks), worker_rank=worker.rank,
                     local_rank=worker.local_rank,
@@ -154,6 +156,84 @@ class FrontierTrace:
         except Exception as error:
             self.flush_error = type(error).__name__
             logger.exception("Frontier observer flush failed; trace incomplete")
+
+    @staticmethod
+    def record_runner_batch(runner, scheduler_output, deferred_state_corrections_fn):
+        """Record host input counts; never resolve deferred or device corrections."""
+        trace = getattr(runner, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            parent = scheduler_output.frontier_step_id
+            if parent is None:
+                trace.missing_parents += 1
+            batch = runner.input_batch
+            unknown = None
+            if deferred_state_corrections_fn is not None:
+                unknown = "deferred_state_corrections"
+            elif runner.use_async_spec_decode and batch.prev_req_id_to_index:
+                unknown = "gpu_corrected_indices"
+            requests = []
+            for index, request_id in enumerate(batch.req_ids):
+                count = int(scheduler_output.num_scheduled_tokens[request_id])
+                prefill = decode = None
+                phase = "unknown"
+                if unknown is None:
+                    remaining = (int(batch.num_prompt_tokens[index])
+                                 - int(batch.num_computed_tokens_cpu[index]))
+                    prefill = min(count, max(0, remaining))
+                    decode = count - prefill
+                    phase = "decode" if prefill == 0 else (
+                        "prefill" if decode == 0 else "mixed")
+                requests.append(dict(request_id=request_id, num_scheduled_tokens=count,
+                                     phase=phase, prefill_input_tokens=prefill,
+                                     decode_input_tokens=decode))
+            trace.record("runner_batch", scheduler_output, parent_id=parent,
+                         num_tokens_unpadded=
+                             scheduler_output.total_num_scheduled_tokens,
+                         requests=requests, phase_unknown_reason=unknown)
+        except Exception as error:
+            trace.error = type(error).__name__
+            logger.exception("Frontier runner batch failed; trace incomplete")
+
+    @staticmethod
+    def record_runner_dispatch(runner, scheduler_output, cudagraph_mode, batch_desc,
+                               num_reqs_padded, should_ubatch, has_encoder_input):
+        """Record final host dispatch, not graph capture, replay or completion."""
+        trace = getattr(runner, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            parent = scheduler_output.frontier_step_id
+            if parent is None:
+                trace.missing_parents += 1
+            descriptor = {key: getattr(batch_desc, key) for key in (
+                "num_tokens", "num_reqs", "uniform", "has_lora", "num_active_loras")}
+            trace.record("runner_graph_dispatch", scheduler_output, parent_id=parent,
+                         cudagraph_mode=cudagraph_mode.name,
+                         batch_descriptor=descriptor,
+                         num_tokens_padded=batch_desc.num_tokens,
+                         num_reqs_padded=num_reqs_padded, should_ubatch=should_ubatch,
+                         has_encoder_input=has_encoder_input, graph_execution="unknown")
+        except Exception as error:
+            trace.error = type(error).__name__
+            logger.exception("Frontier runner dispatch failed; trace incomplete")
+
+    @staticmethod
+    def record_runner_skip(runner, scheduler_output, reason):
+        """Record native early exits without inventing dispatch or padding."""
+        trace = getattr(runner, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            parent = scheduler_output.frontier_step_id
+            if parent is None:
+                trace.missing_parents += 1
+            trace.record("runner_skip", scheduler_output, parent_id=parent,
+                         reason=reason)
+        except Exception as error:
+            trace.error = type(error).__name__
+            logger.exception("Frontier runner skip failed; trace incomplete")
 
     @staticmethod
     def on_worker_call(native):
