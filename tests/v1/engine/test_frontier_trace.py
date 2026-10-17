@@ -233,6 +233,34 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertEqual(footer["pending_scopes"], 0)
         self.assertTrue(footer["host_evidence_incomplete"])
 
+    def test_dp_result_presence_never_establishes_peer_or_collective_identity(self):
+        trace = self.worker_trace()
+        runner = SimpleNamespace(frontier_trace=trace)
+        parent = SimpleNamespace(frontier_step_id="current",
+                                 total_num_scheduled_tokens=5)
+        descriptor = SimpleNamespace(num_tokens=8, num_reqs=4, uniform=True,
+                                     has_lora=False, num_active_loras=0)
+        cls = module.FrontierTrace
+        cls.record_runner_dispatch(runner, parent, SimpleNamespace(name="FULL"),
+            descriptor, 4, False, False, dp_padding_returned=True)
+        cls.record_runner_dispatch(runner, None, SimpleNamespace(name="NONE"),
+            descriptor, 4, False, None, dummy_tokens=[2, 2, 1], dummy_flags={},
+            dp_padding_returned=False)
+        cls.record_runner_dispatch(SimpleNamespace(frontier_trace=None), object(),
+            object(), object(), 0, False, None, dp_padding_returned=object())
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual(rows[1]["parent_id"], "current")
+        self.assertIsNone(rows[2]["parent_id"])
+        self.assertEqual([r["dp_coordination"]["returned"] for r in rows[1:3]],
+                         [True, False])
+        for row in rows[1:3]:
+            self.assertEqual(row["dp_coordination"]["collective_identity"], "unknown")
+            self.assertEqual(row["dp_coordination"]["peer_token_counts"], "unobserved")
+            self.assertEqual(row["dp_coordination"]["pre_sync_local_mode_and_padding"],
+                             "unobserved")
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
     def test_capacity_drop_keeps_pending_host_scope_and_native_result(self):
         trace = self.worker_trace()
         trace.capacity = 1

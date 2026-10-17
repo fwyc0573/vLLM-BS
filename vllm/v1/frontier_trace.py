@@ -199,7 +199,8 @@ class FrontierTrace:
     @staticmethod
     def record_runner_dispatch(runner, scheduler_output, cudagraph_mode, batch_desc,
                                num_reqs_padded, should_ubatch, has_encoder_input,
-                               *, dummy_tokens=None, dummy_flags=None):
+                               *, dummy_tokens=None, dummy_flags=None,
+                               dp_padding_returned=None):
         """Record final host dispatch, not graph capture, replay or completion."""
         trace = getattr(runner, "frontier_trace", None)
         if trace is None:
@@ -217,6 +218,11 @@ class FrontierTrace:
                 kind = "runner_dummy_dispatch"
                 fields.update(dummy_tokens=dummy_tokens, dummy_flags=dummy_flags,
                               num_tokens_unpadded=sum(dummy_tokens))
+            if dp_padding_returned is not None:
+                fields["dp_coordination"] = dict(
+                    returned=dp_padding_returned, collective_identity="unknown",
+                    peer_token_counts="unobserved",
+                    pre_sync_local_mode_and_padding="unobserved")
             trace.record(kind, scheduler_output, parent_id=parent,
                          cudagraph_mode=cudagraph_mode.name,
                          batch_descriptor=descriptor,

@@ -4555,6 +4555,7 @@ class GPUModelRunner(
             FrontierTrace.record_runner_dispatch(
                 self, scheduler_output, cudagraph_mode, batch_desc,
                 num_reqs_padded, should_ubatch, has_encoder_input,
+                dp_padding_returned=num_tokens_across_dp is not None,
             )
 
         # Run the model.
@@ -6111,6 +6112,7 @@ class GPUModelRunner(
                 dummy_flags=dict(uniform_decode=uniform_decode, is_profile=is_profile,
                                  is_graph_capturing=is_graph_capturing,
                                  create_mixed_batch=create_mixed_batch),
+                dp_padding_returned=num_tokens_across_dp is not None,
             )
         dcp_dummy_context_len = get_dcp_dummy_context_len(
             self.dcp_world_size,
