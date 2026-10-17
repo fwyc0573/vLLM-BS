@@ -69,6 +69,7 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.frontier_trace import FrontierTrace
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -391,6 +392,7 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
+            self.frontier_trace = FrontierTrace.from_env(None, worker=self)
 
             if self.use_v2_model_runner:
                 logger.info_once("Using V2 Model Runner")
@@ -1041,6 +1043,7 @@ class Worker(WorkerBase):
             )
         return self.profiler.annotate_context_manager(annotation)
 
+    @FrontierTrace.on_worker_call
     @torch.inference_mode()
     @with_gpu_sync_check
     def sample_tokens(
@@ -1048,6 +1051,7 @@ class Worker(WorkerBase):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self.model_runner.sample_tokens(grammar_output)
 
+    @FrontierTrace.on_worker_call
     @torch.inference_mode()
     @with_gpu_sync_check
     def execute_model(
@@ -1362,6 +1366,7 @@ class Worker(WorkerBase):
         if not self._weight_update_is_draft:
             self.model_runner.reset_lora_state()
 
+    @FrontierTrace.on_shutdown
     def shutdown(self) -> None:
         gc.unfreeze()
 

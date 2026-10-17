@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Engine-local host observations; worker and rank evidence is not yet collected."""
+"""Process-local host observations without device or completion inspection."""
 
 import json
 import logging
@@ -19,7 +19,7 @@ class FrontierTrace:
     """Buffer host records until native shutdown, without controlling execution."""
 
     @classmethod
-    def from_env(cls, engine_request_owner: int):
+    def from_env(cls, owner, *, worker=None):
         """Read explicit clean/light run inputs from VLLM_FRONTIER_OBSERVER JSON."""
         try:
             raw = os.environ.get("VLLM_FRONTIER_OBSERVER")
@@ -28,7 +28,26 @@ class FrontierTrace:
             inputs = json.loads(raw)
             if inputs["mode"] == "clean":
                 return None
-            return cls(inputs, engine_request_owner)
+            trace = cls(inputs, owner if worker is None else
+                        worker.parallel_config.data_parallel_index)
+            if worker is not None:
+                from vllm.distributed import parallel_state as groups
+                world = groups.get_world_group()
+                observed = dict(tp=groups.get_tp_group(), dp=groups.get_dp_group(),
+                                pp=groups.get_pp_group())
+                if groups._EP is not None:
+                    observed["ep"] = groups.get_ep_group()
+                trace.manifest.update(
+                    coverage="worker_host_transport_only", run_verified=False,
+                    global_rank=world.rank, observed_ranks=[world.rank],
+                    world_ranks=list(world.ranks), worker_rank=worker.rank,
+                    local_rank=worker.local_rank,
+                    groups={name: {"ranks": list(group.ranks),
+                                   "rank_in_group": group.rank_in_group}
+                            for name, group in observed.items()},
+                    sampling_parent_transport=("v2_unsupported" if
+                        worker.use_v2_model_runner else "v1_retained_scheduler_output"))
+            return trace
         except Exception:
             logger.exception(
                 "Frontier observer initialization failed; trace incomplete"
@@ -59,12 +78,14 @@ class FrontierTrace:
         self.path = Path(inputs["output_dir"]) / f"{instance}.jsonl"
         self.records = bytearray()
         self.sequence = self.steps = self.drops = self.pending = self.count = 0
+        self.pending_scopes = self.missing_parents = self.worker_errors = 0
+        self.worker_error = None
         self.error = self.flush_error = None
         self.closed = False
         self.shutdown_depth = 0
 
-    def record(self, kind: str, scheduler_output):
-        """Assign once at schedule; submit/consume read the retained object's ID."""
+    def record(self, kind: str, scheduler_output=None, **fields):
+        """Encode engine identities and worker scopes through the same byte cap."""
         try:
             self.sequence += 1
             if kind == "schedule":
@@ -77,10 +98,11 @@ class FrontierTrace:
             elif kind == "consume":
                 self.pending -= 1
             record = {**self.identity, "kind": kind, "sequence": self.sequence,
-                      "time_ns": time.monotonic_ns(),
-                      "step_id": scheduler_output.frontier_step_id,
-                      "total_num_scheduled_tokens":
-                          scheduler_output.total_num_scheduled_tokens}
+                      "time_ns": time.monotonic_ns(), **fields}
+            if scheduler_output is not None:
+                record.update(step_id=scheduler_output.frontier_step_id,
+                              total_num_scheduled_tokens=
+                                  scheduler_output.total_num_scheduled_tokens)
             if kind == "schedule":
                 record["num_scheduled_tokens"] = scheduler_output.num_scheduled_tokens
             encoded = (json.dumps(record) + "\n").encode()
@@ -113,6 +135,17 @@ class FrontierTrace:
                       "engine_trace_complete":
                           normal and not (self.drops or self.pending or self.error),
                       "run_verified": False}
+            if self.manifest["coverage"] == "worker_host_transport_only":
+                footer.pop("engine_trace_complete")
+                footer.update(pending_scopes=self.pending_scopes,
+                              missing_parent_count=self.missing_parents,
+                              native_call_error_count=self.worker_errors,
+                              native_call_error=self.worker_error,
+                              host_evidence_incomplete=not normal or bool(
+                                  self.drops or self.error or self.pending_scopes
+                                  or self.missing_parents or self.worker_errors
+                                  or self.manifest["sampling_parent_transport"] ==
+                                  "v2_unsupported"))
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("xb") as stream:
                 stream.write((json.dumps(self.manifest) + "\n").encode())
@@ -121,6 +154,57 @@ class FrontierTrace:
         except Exception as error:
             self.flush_error = type(error).__name__
             logger.exception("Frontier observer flush failed; trace incomplete")
+
+    @staticmethod
+    def on_worker_call(native):
+        """Observe host entry/return; never resolve the native return object."""
+        @wraps(native)
+        def observe(worker, *args, **kwargs):
+            trace = getattr(worker, "frontier_trace", None)
+            if trace is None:
+                return native(worker, *args, **kwargs)
+            scheduler_output = parent = scope = error = None
+            try:
+                scope = trace.sequence + 1
+                trace.pending_scopes += 1
+                if native.__name__ == "execute_model":
+                    scheduler_output = (
+                        args[0] if args else kwargs.get("scheduler_output")
+                    )
+                else:
+                    scheduler_output = getattr(
+                        getattr(worker.model_runner, "execute_model_state", None),
+                        "scheduler_output", None)
+                parent = getattr(scheduler_output, "frontier_step_id", None)
+                if parent is None:
+                    trace.missing_parents += 1
+                trace.record("worker_begin", scheduler_output, method=native.__name__,
+                             scope_id=scope, parent_id=parent)
+            except Exception as observer_error:
+                trace.error = type(observer_error).__name__
+                logger.exception(
+                    "Frontier observer preparation failed; trace incomplete"
+                )
+            try:
+                return native(worker, *args, **kwargs)
+            except BaseException as native_error:
+                error = type(native_error).__name__
+                trace.worker_errors += 1
+                trace.worker_error = error
+                raise
+            finally:
+                try:
+                    count = trace.count
+                    trace.record("worker_end", scheduler_output, method=native.__name__,
+                                 scope_id=scope, parent_id=parent, native_error=error,
+                                 completion="method_return" if error is None
+                                 else "method_error")
+                    if trace.count > count:
+                        trace.pending_scopes -= 1
+                except Exception as observer_error:
+                    trace.error = type(observer_error).__name__
+                    logger.exception("Frontier observer end failed; trace incomplete")
+        return observe
 
     @staticmethod
     def on_shutdown(shutdown):
