@@ -251,6 +251,51 @@ class FrontierTrace:
             logger.exception("Frontier runner skip failed; trace incomplete")
 
     @staticmethod
+    def attach_nixl_trace(worker):
+        """Share the worker recorder only with the native pull connector worker."""
+        trace = getattr(worker, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            from vllm.distributed.kv_transfer import (
+                get_kv_transfer_group, has_kv_transfer_group,
+            )
+            if not has_kv_transfer_group():
+                return
+            connector = get_kv_transfer_group()
+            loaded = sys.modules.get(
+                "vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector")
+            if loaded is not None and isinstance(connector, loaded.NixlPullConnector):
+                connector.connector_worker.frontier_trace = trace
+        except Exception as error:
+            trace.error = type(error).__name__
+            logger.exception("Frontier NIXL binding failed; trace incomplete")
+
+    @staticmethod
+    def record_nixl_read(worker, phase, request_id, remote_request_id,
+                         remote_engine_id, remote_rank, local_blocks, remote_blocks,
+                         local_descs, remote_descs, handle, native_error=None):
+        """Record native READ host boundaries without causal or device claims."""
+        trace = getattr(worker, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            trace.missing_parents += 1
+            trace.record("nixl_read", parent_id=None, phase=phase,
+                         local_engine_id=worker.engine_id, request_id=request_id,
+                         remote_request_id=remote_request_id,
+                         remote_engine_id=remote_engine_id, remote_rank=remote_rank,
+                         local_block_counts=[len(group) for group in local_blocks],
+                         remote_block_counts=[len(group) for group in remote_blocks],
+                         descriptor_shapes=[list(local_descs.shape),
+                                            list(remote_descs.shape)],
+                         native_handle=handle, handle_incarnation="unknown",
+                         native_error=native_error, device_completion="unobserved")
+        except Exception as error:
+            trace.error = type(error).__name__
+            logger.exception("Frontier NIXL observation failed; trace incomplete")
+
+    @staticmethod
     def on_worker_call(native):
         """Observe host entry/return; never resolve the native return object."""
         @wraps(native)

@@ -261,6 +261,83 @@ class TestFrontierTrace(unittest.TestCase):
                              "unobserved")
         self.assertTrue(rows[-1]["host_evidence_incomplete"])
 
+    def test_nixl_read_records_native_metadata_without_parent_or_lifetime_claim(self):
+        cls = module.FrontierTrace
+        cls.record_nixl_read(SimpleNamespace(frontier_trace=None), "prepare_begin",
+            *([object()] * 10))
+        trace = self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
+        local, remote = [[1, 2], []], [[6, 7], []]
+        class Descriptors:
+            shape = (4,)
+            def __iter__(self):
+                raise AssertionError("Descriptor values must not be read")
+        for phase, handle in (("prepare_begin", None), ("prepare_return", 17),
+                              ("submit_begin", 17), ("submit_return", 17)):
+            cls.record_nixl_read(worker, phase, "req", "remote-req", "prefill", 3,
+                local, remote, Descriptors(), Descriptors(), handle)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual([r["phase"] for r in rows[1:-1]],
+            ["prepare_begin", "prepare_return", "submit_begin", "submit_return"])
+        row = rows[2]
+        self.assertEqual((row["local_engine_id"], row["remote_engine_id"],
+                          row["remote_rank"], row["native_handle"]),
+                         ("decode", "prefill", 3, 17))
+        self.assertEqual(row["local_block_counts"], [2, 0])
+        self.assertEqual(row["descriptor_shapes"], [[4], [4]])
+        self.assertIsNone(row["parent_id"])
+        self.assertEqual(row["handle_incarnation"], "unknown")
+        self.assertEqual(row["device_completion"], "unobserved")
+        self.assertNotIn("step_id", row)
+        self.assertEqual((local, remote), ([[1, 2], []], [[6, 7], []]))
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
+    def test_nixl_binding_shares_one_recorder_only_with_native_pull_worker(self):
+        cls = module.FrontierTrace
+        cls.attach_nixl_trace(SimpleNamespace(frontier_trace=None))
+        trace = self.worker_trace()
+        class PullConnector:
+            connector_worker = SimpleNamespace()
+        connector = PullConnector()
+        group = SimpleNamespace(has_kv_transfer_group=lambda: True,
+                                get_kv_transfer_group=lambda: connector)
+        worker = SimpleNamespace(frontier_trace=trace)
+        modules = {"vllm.distributed.kv_transfer": group,
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector":
+                SimpleNamespace(NixlPullConnector=PullConnector)}
+        with patch.dict("sys.modules", modules):
+            cls.attach_nixl_trace(worker)
+            self.assertIs(connector.connector_worker.frontier_trace, trace)
+            group.get_kv_transfer_group = lambda: object()
+            cls.attach_nixl_trace(worker)
+            with patch.dict("sys.modules", {list(modules)[1]: None}):
+                cls.attach_nixl_trace(worker)
+                self.assertIsNone(trace.error)
+            group.has_kv_transfer_group = lambda: False
+            group.get_kv_transfer_group = lambda: self.fail("No group must not be read")
+            cls.attach_nixl_trace(worker)
+        self.assertEqual((trace.sequence, trace.error), (0, None))
+
+    def test_nixl_observer_errors_and_drops_remain_incomplete(self):
+        cls = module.FrontierTrace
+        trace = self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
+        descs = SimpleNamespace(shape=(1,))
+        cls.record_nixl_read(worker, "setup_error", "r", "p", "prefill", 0,
+            [[1]], [[2]], descs, descs, 7, "RuntimeError")
+        cls.record_nixl_read(worker, "prepare_begin", "r", "p", "prefill", 0,
+            [[1]], [[2]], object(), descs, None)
+        trace.capacity = 1
+        cls.record_nixl_read(worker, "submit_return", "r", "p", "prefill", 0,
+            [[1]], [[2]], descs, descs, 7)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual(rows[1]["native_error"], "RuntimeError")
+        self.assertEqual(rows[-1]["observer_error"], "AttributeError")
+        self.assertEqual(rows[-1]["drop_count"], 1)
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
     def test_capacity_drop_keeps_pending_host_scope_and_native_result(self):
         trace = self.worker_trace()
         trace.capacity = 1

@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
 )
 from vllm.logger import init_logger
+from vllm.v1.frontier_trace import FrontierTrace
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -319,6 +320,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Prepare transfer with Nixl.
         handle = None
         try:
+            if getattr(self, "frontier_trace", None) is not None:
+                FrontierTrace.record_nixl_read(self, "prepare_begin", request_id,
+                    remote_request_id, dst_engine_id, remote_rank, local_block_ids,
+                    remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
+                    handle)
             handle = self.nixl_wrapper.make_prepped_xfer(
                 "READ",
                 local_xfer_side_handle,
@@ -328,12 +334,33 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 notif_msg=notif_id,
             )
 
+            if getattr(self, "frontier_trace", None) is not None:
+                FrontierTrace.record_nixl_read(self, "prepare_return", request_id,
+                    remote_request_id, dst_engine_id, remote_rank, local_block_ids,
+                    remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
+                    handle)
+
             # Begin async xfer.
+            if getattr(self, "frontier_trace", None) is not None:
+                FrontierTrace.record_nixl_read(self, "submit_begin", request_id,
+                    remote_request_id, dst_engine_id, remote_rank, local_block_ids,
+                    remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
+                    handle)
             self.nixl_wrapper.transfer(handle)
+            if getattr(self, "frontier_trace", None) is not None:
+                FrontierTrace.record_nixl_read(self, "submit_return", request_id,
+                    remote_request_id, dst_engine_id, remote_rank, local_block_ids,
+                    remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
+                    handle)
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)
         except Exception as e:
+            if getattr(self, "frontier_trace", None) is not None:
+                FrontierTrace.record_nixl_read(self, "setup_error", request_id,
+                    remote_request_id, dst_engine_id, remote_rank, local_block_ids,
+                    remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
+                    handle, type(e).__name__)
             # mark all (logical) blocks for this request as invalid
             self._log_failure(
                 failure_type="transfer_setup_failed",
