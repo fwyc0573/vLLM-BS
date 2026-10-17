@@ -338,6 +338,52 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertEqual(rows[-1]["drop_count"], 1)
         self.assertTrue(rows[-1]["host_evidence_incomplete"])
 
+    def test_nixl_done_and_receive_reports_do_not_establish_readiness(self):
+        cls = module.FrontierTrace
+        cls.record_nixl_completion(SimpleNamespace(frontier_trace=None), object(),
+                                   object(), object())
+        trace = self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
+        cls.record_nixl_completion(worker, "done_observed", "r", 7,
+                                   native_state="DONE")
+        cls.record_nixl_completion(worker, "state_failed", "r", 7,
+                                   native_state="ERR")
+        cls.record_nixl_completion(worker, "completion_exception", "r", 7,
+                                   native_error="RuntimeError")
+        for request_id, failed in (("r", True), ("s", False)):
+            cls.record_nixl_completion(worker, "receive_report", request_id, None,
+                                       failed=failed)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual([r["phase"] for r in rows[1:-1]],
+            ["done_observed", "state_failed", "completion_exception", "receive_report",
+             "receive_report"])
+        self.assertEqual(rows[1]["native_state"], "DONE")
+        self.assertIsNone(rows[3]["native_state"])
+        self.assertEqual(rows[3]["native_error"], "RuntimeError")
+        self.assertEqual([r["failed"] for r in rows[4:6]], [True, False])
+        self.assertTrue(all(r["parent_id"] is None and "step_id" not in r
+                            for r in rows[1:-1]))
+        self.assertTrue(all(r["handle_incarnation"] == "unknown"
+                            and r["device_completion"] == "unobserved"
+                            and r["scheduler_readiness"] == "unobserved"
+                            for r in rows[1:-1]))
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
+    def test_nixl_completion_errors_and_drops_never_prove_readiness(self):
+        cls = module.FrontierTrace
+        trace = self.worker_trace()
+        cls.record_nixl_completion(SimpleNamespace(frontier_trace=trace),
+                                   "done_observed", "r", 7, native_state="DONE")
+        trace.capacity = 1
+        cls.record_nixl_completion(SimpleNamespace(frontier_trace=trace,
+            engine_id="decode"), "receive_report", "r", None, failed=True)
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual(footer["observer_error"], "AttributeError")
+        self.assertEqual(footer["drop_count"], 1)
+        self.assertTrue(footer["host_evidence_incomplete"])
+
     def test_capacity_drop_keeps_pending_host_scope_and_native_result(self):
         trace = self.worker_trace()
         trace.capacity = 1

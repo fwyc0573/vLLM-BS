@@ -78,6 +78,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.frontier_trace import FrontierTrace
 from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -2175,6 +2176,10 @@ class NixlBaseConnectorWorker:
             del self._reqs_to_send[req_id]
             done_sending.add(req_id)
 
+        if getattr(self, "frontier_trace", None) is not None:
+            for req_id in done_recving:
+                FrontierTrace.record_nixl_completion(self, "receive_report", req_id,
+                    None, failed=req_id in failed_recv_reqs)
         return done_sending, done_recving
 
     def _sync_device_after_mamba_recv(
@@ -2236,6 +2241,9 @@ class NixlBaseConnectorWorker:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
                     if xfer_state == "DONE":
+                        if getattr(self, "frontier_trace", None) is not None:
+                            FrontierTrace.record_nixl_completion(self, "done_observed",
+                                req_id, handle, native_state=xfer_state)
                         # Get telemetry from NIXL
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)
@@ -2244,6 +2252,9 @@ class NixlBaseConnectorWorker:
                         in_progress.append(handle)
                         continue
                     else:
+                        if getattr(self, "frontier_trace", None) is not None:
+                            FrontierTrace.record_nixl_completion(self, "state_failed",
+                                req_id, handle, native_state=xfer_state)
                         self._log_failure(
                             failure_type="transfer_failed",
                             msg="Marking blocks as invalid",
@@ -2252,6 +2263,10 @@ class NixlBaseConnectorWorker:
                         )
                         self._handle_failed_transfer(req_id, handle)
                 except Exception as e:
+                    if getattr(self, "frontier_trace", None) is not None:
+                        FrontierTrace.record_nixl_completion(
+                            self, "completion_exception", req_id, handle,
+                            native_error=type(e).__name__)
                     self._log_failure(
                         failure_type="transfer_exception",
                         msg="Marking blocks as invalid",

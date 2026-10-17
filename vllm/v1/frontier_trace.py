@@ -296,6 +296,25 @@ class FrontierTrace:
             logger.exception("Frontier NIXL observation failed; trace incomplete")
 
     @staticmethod
+    def record_nixl_completion(worker, phase, request_id, handle,
+                               *, native_state=None, native_error=None, failed=None):
+        """Record native DONE or receive reporting, not device/scheduler readiness."""
+        trace = getattr(worker, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            trace.missing_parents += 1
+            trace.record("nixl_completion", parent_id=None, phase=phase,
+                         local_engine_id=worker.engine_id, request_id=request_id,
+                         native_handle=handle, native_state=native_state,
+                         native_error=native_error, failed=failed,
+                         handle_incarnation="unknown", device_completion="unobserved",
+                         scheduler_readiness="unobserved")
+        except Exception as error:
+            trace.error = type(error).__name__
+            logger.exception("Frontier NIXL completion failed; trace incomplete")
+
+    @staticmethod
     def on_worker_call(native):
         """Observe host entry/return; never resolve the native return object."""
         @wraps(native)
