@@ -2248,6 +2248,9 @@ class NixlBaseConnectorWorker:
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)
                         self.nixl_wrapper.release_xfer_handle(handle)
+                        if getattr(self, "frontier_trace", None) is not None:
+                            FrontierTrace.record_nixl_completion(self, "release_return",
+                                req_id, handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
                         continue
@@ -2261,6 +2264,9 @@ class NixlBaseConnectorWorker:
                             req_id=req_id,
                             xfer_state=xfer_state,
                         )
+                        if getattr(self, "frontier_trace", None) is not None:
+                            FrontierTrace.record_nixl_completion(self,
+                                "failure_cleanup_begin", req_id, handle)
                         self._handle_failed_transfer(req_id, handle)
                 except Exception as e:
                     if getattr(self, "frontier_trace", None) is not None:
@@ -2273,6 +2279,9 @@ class NixlBaseConnectorWorker:
                         req_id=req_id,
                         error=e,
                     )
+                    if getattr(self, "frontier_trace", None) is not None:
+                        FrontierTrace.record_nixl_completion(self,
+                            "failure_cleanup_begin", req_id, handle)
                     self._handle_failed_transfer(req_id, handle)
 
             if not in_progress:

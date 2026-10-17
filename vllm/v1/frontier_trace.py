@@ -87,6 +87,8 @@ class FrontierTrace:
         self.closed = False
         self.shutdown_depth = 0
         self.nixl_sources = {}
+        self.nixl_transfers = {}
+        self.nixl_prepare_unobserved = False
 
     def record(self, kind: str, scheduler_output=None, **fields):
         """Encode engine identities and worker scopes through the same byte cap."""
@@ -332,6 +334,69 @@ class FrontierTrace:
             trace.error = type(error).__name__
             logger.exception("Frontier NIXL READ source failed; trace incomplete")
 
+    def _record_nixl_transfer(self, kind, phase, worker, request_id, handle,
+                               source=None, **fields):
+        key = (worker.engine_id, handle)
+        preparing = (phase == "prepare_return" and handle is not None
+                     and fields["native_error"] is None)
+        unobserved = self.nixl_prepare_unobserved
+        self.nixl_prepare_unobserved |= preparing
+        present = key in self.nixl_transfers
+        entry = self.nixl_transfers.get(key)
+        if present:
+            self.nixl_transfers[key] = None
+        if kind == "nixl_read":
+            source = self._nixl_source(source)
+            consistent = all(source.get(name) is not None for name in (
+                "source_step_id", "receive_sequence", "read_sequence")) and all(
+                    source.get(name) == value for name, value in dict(
+                        local_engine_id=worker.engine_id, request_id=request_id,
+                        remote_request_id=fields["remote_request_id"],
+                        remote_engine_id=fields["remote_engine_id"]).items())
+            if not consistent or (entry is not None and any(
+                    entry[name] != value for name, value in source.items())):
+                entry = None
+            if phase == "prepare_return":
+                if present:
+                    self.error = "ValueError"
+                    entry = None
+                elif consistent and preparing and not unobserved:
+                    entry = dict(source, prepare_sequence=self.sequence + 1,
+                        handle_incarnation=f"{self.identity['run_id']}:"
+                            f"{self.identity['process_instance']}:{self.sequence + 1}")
+            source = source if consistent else {}
+            fields.update(
+                local_block_counts=[len(group) for group in fields.pop("local_blocks")],
+                remote_block_counts=[len(group) for group in
+                                     fields.pop("remote_blocks")],
+                descriptor_shapes=[list(fields.pop("local_descs").shape),
+                                   list(fields.pop("remote_descs").shape)])
+        else:
+            if entry is not None and entry["request_id"] != request_id:
+                self.error = "ValueError"
+                entry = None
+            source = entry or {}
+        fields.update(source, local_engine_id=worker.engine_id, request_id=request_id,
+                      source_step_id=source.get("source_step_id"),
+                      receive_sequence=source.get("receive_sequence"),
+                      read_sequence=source.get("read_sequence"),
+                      source_status=("observed" if source.get("source_step_id")
+                                     is not None else "unknown"),
+                      prepare_sequence=entry["prepare_sequence"] if entry else None,
+                      handle_incarnation=entry["handle_incarnation"] if entry
+                      else "unknown")
+        count = self.count
+        self.record(kind, parent_id=None, phase=phase, native_handle=handle, **fields)
+        if preparing and self.count > count:
+            self.nixl_prepare_unobserved = unobserved
+            self.nixl_transfers[key] = None
+        if entry is not None and self.count > count:
+            if phase == "release_return":
+                if fields["native_error"] is None:
+                    self.nixl_transfers.pop(key)
+            elif phase != "failure_cleanup_begin":
+                self.nixl_transfers[key] = entry
+
     @staticmethod
     def record_nixl_read(worker, phase, request_id, remote_request_id,
                          remote_engine_id, remote_rank, local_blocks, remote_blocks,
@@ -343,21 +408,12 @@ class FrontierTrace:
             return
         try:
             trace.missing_parents += 1
-            source = trace._nixl_source(read_spec)
-            trace.record("nixl_read", parent_id=None, phase=phase,
-                         source_step_id=source.get("source_step_id"),
-                         receive_sequence=source.get("receive_sequence"),
-                         read_sequence=source.get("read_sequence"),
-                         source_status=("observed" if source.get("source_step_id")
-                                        is not None else "unknown"),
-                         local_engine_id=worker.engine_id, request_id=request_id,
+            trace._record_nixl_transfer("nixl_read", phase, worker, request_id,
+                         handle, read_spec,
                          remote_request_id=remote_request_id,
                          remote_engine_id=remote_engine_id, remote_rank=remote_rank,
-                         local_block_counts=[len(group) for group in local_blocks],
-                         remote_block_counts=[len(group) for group in remote_blocks],
-                         descriptor_shapes=[list(local_descs.shape),
-                                            list(remote_descs.shape)],
-                         native_handle=handle, handle_incarnation="unknown",
+                         local_blocks=local_blocks, remote_blocks=remote_blocks,
+                         local_descs=local_descs, remote_descs=remote_descs,
                          native_error=native_error, device_completion="unobserved")
         except Exception as error:
             trace.error = type(error).__name__
@@ -372,11 +428,9 @@ class FrontierTrace:
             return
         try:
             trace.missing_parents += 1
-            trace.record("nixl_completion", parent_id=None, phase=phase,
-                         local_engine_id=worker.engine_id, request_id=request_id,
-                         native_handle=handle, native_state=native_state,
-                         native_error=native_error, failed=failed,
-                         handle_incarnation="unknown", device_completion="unobserved",
+            trace._record_nixl_transfer("nixl_completion", phase, worker, request_id,
+                         handle, native_state=native_state, native_error=native_error,
+                         failed=failed, device_completion="unobserved",
                          scheduler_readiness="unobserved")
         except Exception as error:
             trace.error = type(error).__name__

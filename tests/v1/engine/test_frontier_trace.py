@@ -449,6 +449,69 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertEqual(rows[-1]["drop_count"], 1)
         self.assertTrue(rows[-1]["host_evidence_incomplete"])
 
+    def test_nixl_numeric_reuse_requires_an_observed_release_and_keeps_source(self):
+        class Request:
+            remote = SimpleNamespace(request_id="p", engine_id="prefill")
+        cls = module.FrontierTrace
+        trace = self.worker_trace()
+        trace.capacity = 100000
+        worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
+        meta = Request()
+        cls.bind_nixl_source(SimpleNamespace(connector_worker=worker),
+            SimpleNamespace(frontier_step_id="original", kv_connector_metadata=
+                            SimpleNamespace(reqs_to_recv={"r": meta})))
+        descs = SimpleNamespace(shape=(2,))
+        for _ in range(2):
+            read = Request()
+            cls.record_nixl_read_source(worker, meta, read)
+            for phase in ("prepare_return", "submit_return"):
+                cls.record_nixl_read(worker, phase, "r", "p", "prefill", 0,
+                    [[1], [2]], [[3], [4]], descs, descs, 7, read_spec=read)
+            del read
+            cls.record_nixl_completion(worker, "done_observed", "r", 7,
+                                       native_state="DONE")
+            cls.record_nixl_completion(worker, "release_return", "r", 7)
+        cls.record_nixl_completion(worker, "receive_report", "r", None, failed=False)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        transfers = [r for r in rows if r["kind"] in
+                     ("nixl_read", "nixl_completion")]
+        first = transfers[0]["handle_incarnation"]
+        second = transfers[4]["handle_incarnation"]
+        self.assertNotEqual(first, "unknown")
+        self.assertNotEqual(first, second)
+        self.assertTrue(all(r["handle_incarnation"] == first for r in transfers[:4]))
+        self.assertTrue(all(r["handle_incarnation"] == second for r in transfers[4:8]))
+        self.assertTrue(all(r["source_step_id"] == "original" for r in transfers[:8]))
+        self.assertEqual(transfers[-1]["handle_incarnation"], "unknown")
+        self.assertTrue(all(r["parent_id"] is None for r in transfers))
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
+    def test_unproven_prepare_never_recovers_through_numeric_reuse(self):
+        class Request:
+            remote = SimpleNamespace(request_id="p", engine_id="prefill")
+        cls = module.FrontierTrace
+        for capacity in (1, 100000):
+            trace = self.worker_trace()
+            trace.capacity = capacity
+            worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
+            descs = SimpleNamespace(shape=(1,))
+            cls.record_nixl_read(worker, "prepare_return", "r", "p", "prefill", 0,
+                [[1]], [[2]], descs, descs, 7)
+            cls.record_nixl_completion(worker, "failure_cleanup_begin", "r", 7)
+            trace.capacity = 100000
+            meta, read = Request(), Request()
+            cls.bind_nixl_source(SimpleNamespace(connector_worker=worker),
+                SimpleNamespace(frontier_step_id="later", kv_connector_metadata=
+                                SimpleNamespace(reqs_to_recv={"r": meta})))
+            cls.record_nixl_read_source(worker, meta, read)
+            cls.record_nixl_read(worker, "prepare_return", "r", "p", "prefill", 0,
+                [[1]], [[2]], descs, descs, 7, read_spec=read)
+            cls.record_nixl_completion(worker, "done_observed", "r", 7)
+            trace.close()
+            rows = list(map(json.loads, trace.path.read_text().splitlines()))
+            self.assertEqual(rows[-2]["handle_incarnation"], "unknown")
+
     def test_capacity_drop_keeps_pending_host_scope_and_native_result(self):
         trace = self.worker_trace()
         trace.capacity = 1

@@ -372,6 +372,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_rank,
             )
+            if getattr(self, "frontier_trace", None) is not None:
+                FrontierTrace.record_nixl_completion(self, "failure_cleanup_begin",
+                    request_id, handle)
             self._handle_failed_transfer(request_id, handle)
 
     def _get_new_notifs(self) -> set[str]:
