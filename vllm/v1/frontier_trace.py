@@ -143,7 +143,13 @@ class FrontierTrace:
                       "run_verified": False}
             if self.manifest["coverage"] == "worker_host_transport_only":
                 footer.pop("engine_trace_complete")
-                footer.update(pending_scopes=self.pending_scopes,
+                footer.update(
+                    nixl_pending_valid_count=sum(value is not None for value in
+                                                 self.nixl_transfers.values()),
+                    nixl_pending_unresolved_count=sum(value is None for value in
+                                                      self.nixl_transfers.values()),
+                    nixl_prepare_unobserved=self.nixl_prepare_unobserved,
+                    pending_scopes=self.pending_scopes,
                               missing_parent_count=self.missing_parents,
                               native_call_error_count=self.worker_errors,
                               native_call_error=self.worker_error,

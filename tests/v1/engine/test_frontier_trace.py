@@ -512,6 +512,22 @@ class TestFrontierTrace(unittest.TestCase):
             rows = list(map(json.loads, trace.path.read_text().splitlines()))
             self.assertEqual(rows[-2]["handle_incarnation"], "unknown")
 
+    def test_worker_footer_counts_handles_not_groups_or_readiness(self):
+        trace = self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
+        cls = module.FrontierTrace
+        for handle in (7, 8):
+            cls.record_nixl_read(worker, "prepare_return", "r", "p", "prefill", 0,
+                [[1], [2]], [[3], [4]], SimpleNamespace(shape=(2,)),
+                SimpleNamespace(shape=(2,)), handle)
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual((footer["nixl_pending_valid_count"],
+                          footer["nixl_pending_unresolved_count"],
+                          footer["nixl_prepare_unobserved"]), (0, 2, False))
+        self.assertTrue(footer["host_evidence_incomplete"])
+        self.assertFalse(footer["run_verified"])
+
     def test_capacity_drop_keeps_pending_host_scope_and_native_result(self):
         trace = self.worker_trace()
         trace.capacity = 1
@@ -525,3 +541,158 @@ class TestFrontierTrace(unittest.TestCase):
         footer = json.loads(trace.path.read_text().splitlines()[-1])
         self.assertEqual((footer["drop_count"], footer["pending_scopes"]), (2, 1))
         self.assertTrue(footer["host_evidence_incomplete"])
+
+    def nixl_native_worker(self):
+        import ast
+        from collections import defaultdict
+        from functools import partial
+        from queue import SimpleQueue
+        class Request:
+            remote = SimpleNamespace(request_id="p", engine_id="prefill")
+            remote_rank = 0
+            local_block_ids, remote_block_ids = [[1, 2], [3]], [[4, 5], [6]]
+        descs = type("Descriptors", (list,), {"shape": (3,)})([0, 1, 2])
+        trace = self.worker_trace()
+        trace.capacity = 100000
+        info = SimpleNamespace(remote_block_size=1,
+                               remote_physical_blocks_per_logical=1)
+        worker = SimpleNamespace(frontier_trace=trace, engine_id="decode", world_size=1,
+            state="DONE", faults={}, handles=iter((7, 8)), calls=[], failures=[],
+            _is_hma_required=False, _recving_metadata={"r": Request()},
+            _invalid_block_ids=SimpleQueue(), _failed_recv_reqs=SimpleQueue(),
+            _recving_transfers=defaultdict(list),
+            _physical_blocks_per_logical_kv_block=1,
+            kv_cache_config=SimpleNamespace(kv_cache_groups=[0, 1]),
+            dst_num_blocks={"decode": 10, "prefill": 10},
+            _remote_agents={"prefill": {(0, 0): "agent"}},
+            transfer_topo=SimpleNamespace(get_engine_info=lambda _: info,
+                                         block_size_ratio=lambda _: 1))
+        def call(name, *args, **kwargs):
+            worker.calls.append(name)
+            if name in worker.faults:
+                raise worker.faults[name]
+            if name == "prepare":
+                return next(worker.handles)
+            return worker.state if name == "check" else None
+        worker.nixl_wrapper = SimpleNamespace(**{
+            name: partial(call, label) for name, label in
+            (("check_xfer_state", "check"), ("get_xfer_telemetry", "telemetry"),
+             ("release_xfer_handle", "release"), ("make_prepped_xfer", "prepare"),
+             ("transfer", "submit"), ("send_notif", "notify"))})
+        worker.xfer_stats = SimpleNamespace(record_transfer=partial(call, "statistics"),
+            record_failed_transfer=partial(call, "failed_statistics"))
+        worker._log_failure = lambda **kw: worker.failures.append(kw)
+        worker._apply_prefix_caching = lambda **kw: (kw["decode_block_ids"],
+                                                    kw["prefill_block_ids"])
+        worker._compute_desc_ids = lambda **kw: descs
+        root = source.parents[1] / "distributed/kv_transfer/kv_connector/v1/nixl"
+        for filename, names in (("base_worker.py", ("_pop_done_transfers",
+            "_handle_failed_transfer")), ("pull_worker.py", ("_read_blocks",))):
+            path = root / filename
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.FunctionDef) and node.name in names:
+                    ns = {"FrontierTrace": module.FrontierTrace, "ReadSpec": Request}
+                    exec(compile(ast.Module([node], []), str(path), "exec"), ns)
+                    setattr(worker, node.name, ns[node.name].__get__(worker))
+        read, cls = Request(), module.FrontierTrace
+        cls.bind_nixl_source(SimpleNamespace(connector_worker=worker),
+            SimpleNamespace(frontier_step_id="original", kv_connector_metadata=
+                            SimpleNamespace(reqs_to_recv=worker._recving_metadata)))
+        cls.record_nixl_read_source(worker, worker._recving_metadata["r"], read)
+        return worker, read
+
+    nixl_footer_fields = ("nixl_pending_valid_count", "nixl_pending_unresolved_count",
+                          "nixl_prepare_unobserved")
+    def nixl_native_rows(self, worker):
+        worker.frontier_trace.close()
+        return [json.loads(r) for r in
+                worker.frontier_trace.path.read_text().splitlines()]
+
+    def test_native_completion_faults_preserve_order_pending_and_exception(self):
+        cases = (
+            ("DONE", "", "check telemetry statistics release",
+             "done_observed release_return", (0, 0), False),
+            ("PROC", "", "check", "", (1, 0), False),
+            ("DONE", "telemetry", "check telemetry release failed_statistics",
+             "done_observed completion_exception failure_cleanup_begin", (0, 1), False),
+            ("DONE", "statistics", "check telemetry statistics release "
+             "failed_statistics", "done_observed completion_exception "
+             "failure_cleanup_begin", (0, 1), False),
+            ("DONE", "release", "check telemetry statistics release release",
+             "done_observed completion_exception failure_cleanup_begin", (0, 1), True),
+            ("DONE", "check", "check release failed_statistics",
+             "completion_exception failure_cleanup_begin", (0, 1), False),
+            ("ERR", "", "check release failed_statistics",
+             "state_failed failure_cleanup_begin", (0, 1), False),
+            ("DONE", "check failed_statistics", "check release failed_statistics",
+             "completion_exception failure_cleanup_begin", (0, 1), True))
+        for state, faults, calls, phases, pending, propagated in cases:
+            with self.subTest(state=state, faults=faults):
+                worker, read = self.nixl_native_worker()
+                worker._read_blocks(read, "prefill", "r", "p", 11, 12)
+                worker.calls.clear()
+                failure, worker.state = RuntimeError("Native operation failed"), state
+                worker.faults = dict.fromkeys(faults.split(), failure)
+                if propagated:
+                    with self.assertRaises(RuntimeError) as raised:
+                        worker._pop_done_transfers(worker._recving_transfers)
+                    self.assertIs(raised.exception, failure)
+                else:
+                    done = worker._pop_done_transfers(worker._recving_transfers)
+                    self.assertEqual(done, set() if state == "PROC" else {"r"})
+                self.assertEqual(worker.calls, calls.split())
+                if faults or state == "ERR":
+                    self.assertEqual(worker._failed_recv_reqs.get_nowait(), "r")
+                    self.assertEqual(worker._invalid_block_ids.get_nowait(), {1, 2})
+                    if faults:
+                        self.assertIs(worker.failures[-1]["error"], failure)
+                rows = self.nixl_native_rows(worker)
+                events = [r for r in rows if r["kind"] == "nixl_completion"]
+                self.assertEqual([r["phase"] for r in events], phases.split())
+                lifetime = rows[4]["handle_incarnation"]
+                self.assertNotEqual(lifetime, "unknown")
+                for event in events:
+                    self.assertEqual((event["source_step_id"],
+                        event["handle_incarnation"], event["parent_id"]),
+                        ("original", lifetime, None))
+                    if event["phase"] == "completion_exception":
+                        self.assertEqual((event["native_state"], event["native_error"]),
+                                         (None, "RuntimeError"))
+                self.assertEqual(tuple(rows[-1][k] for k in self.nixl_footer_fields),
+                                 (*pending, False))
+    def test_native_read_prefix_setup_errors_and_source_copy_fault(self):
+        cases = (("prefix", "notify", "", (0, 0, False)),
+            ("prepare", "prepare failed_statistics",
+             "prepare_begin setup_error failure_cleanup_begin", (0, 0, False)),
+            ("submit", "prepare submit release failed_statistics", "prepare_begin "
+             "prepare_return submit_begin setup_error failure_cleanup_begin",
+             (0, 1, False)),
+            ("copy", "prepare submit check release failed_statistics prepare submit",
+             "completion_exception failure_cleanup_begin prepare_begin prepare_return "
+             "submit_begin submit_return", (0, 1, True)))
+        for case, calls, phases, pending in cases:
+            with self.subTest(case=case):
+                worker, read = self.nixl_native_worker()
+                failure = RuntimeError("Native setup failed")
+                worker.faults = {case: failure} if case in ("prepare", "submit") else {}
+                if case == "prefix":
+                    read.local_block_ids, read.remote_block_ids = [], []
+                if case == "copy":
+                    with patch.object(module, "dict", side_effect=MemoryError,
+                                      create=True):
+                        worker._read_blocks(read, "prefill", "r", "p", 11, 12)
+                    worker.faults = {"check": failure}
+                    worker._pop_done_transfers(worker._recving_transfers)
+                    worker.faults, worker.handles = {}, iter((7,))
+                self.assertIsNone(worker._read_blocks(
+                    read, "prefill", "r", "p", 11, 12))
+                self.assertEqual(worker.calls, calls.split())
+                rows = self.nixl_native_rows(worker)
+                events = [r for r in rows if r.get("phase") is not None]
+                self.assertEqual([r["phase"] for r in events], phases.split())
+                if case == "copy":
+                    self.assertEqual([r["handle_incarnation"] for r in events],
+                                     ["unknown"] * len(events))
+                    self.assertEqual(rows[-1]["observer_error"], "MemoryError")
+                self.assertEqual(tuple(rows[-1][k] for k in self.nixl_footer_fields),
+                                 pending)
