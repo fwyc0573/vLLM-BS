@@ -84,6 +84,7 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import (
     EngineCoreSentinel,
     fault_tolerant_wrapper,
 )
+from vllm.v1.frontier_trace import FrontierTrace
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_kv_cache_spec_kind
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
@@ -118,6 +119,9 @@ class EngineCore:
         load_general_plugins()
 
         self.vllm_config = vllm_config
+        self.frontier_trace = FrontierTrace.from_env(
+            vllm_config.parallel_config.data_parallel_index
+        )
         if not vllm_config.parallel_config.data_parallel_rank_local:
             logger.info(
                 "Initializing a V1 LLM engine (v%s) with config: %s",
@@ -592,7 +596,11 @@ class EngineCore:
         if not self.scheduler.has_requests():
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        if self.frontier_trace is not None:
+            self.frontier_trace.record("schedule", scheduler_output)
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        if self.frontier_trace is not None:
+            self.frontier_trace.record("submit", scheduler_output)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
             self.capture_iteration_details(scheduler_output) as iteration_details,
@@ -601,6 +609,8 @@ class EngineCore:
             model_output = future.result()
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+        if self.frontier_trace is not None:
+            self.frontier_trace.record("consume", scheduler_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -650,10 +660,14 @@ class EngineCore:
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            if self.frontier_trace is not None:
+                self.frontier_trace.record("schedule", scheduler_output)
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
                 )
+            if self.frontier_trace is not None:
+                self.frontier_trace.record("submit", scheduler_output)
             if self.is_ec_consumer:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
 
@@ -703,6 +717,8 @@ class EngineCore:
                 # call failed - raise that exception.
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
+        if self.frontier_trace is not None:
+            self.frontier_trace.record("consume", scheduler_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -747,6 +763,7 @@ class EngineCore:
             # More efficient to abort all as a single batch.
             self.abort_requests(request_ids)
 
+    @FrontierTrace.on_shutdown
     def shutdown(self):
         logger.debug_once("[shutdown] EngineCore: tearing down local resources")
         self.structured_output_manager.clear_backend()
@@ -2027,6 +2044,7 @@ class DPEngineCoreProc(EngineCoreProc):
         dp_group, dp_store = parallel_config.stateless_init_dp_group(return_store=True)
         self.dp_group, self.dp_store = dp_group, dp_store
 
+    @FrontierTrace.on_shutdown
     def shutdown(self):
         super().shutdown()
         if dp_group := getattr(self, "dp_group", None):
