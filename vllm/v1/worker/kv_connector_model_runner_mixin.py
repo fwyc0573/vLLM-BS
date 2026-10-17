@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.frontier_trace import FrontierTrace
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import (
     KVConnectorOutput,
@@ -92,6 +93,7 @@ class KVConnectorModelRunnerMixin:
         # These transfers are designed to be async and the requests
         # involved may be disjoint from the running requests.
         # Do this here to save a collective_rpc.
+        FrontierTrace.bind_nixl_source(kv_connector, scheduler_output)
         kv_connector.start_load_kv(get_forward_context())
         try:
             yield output

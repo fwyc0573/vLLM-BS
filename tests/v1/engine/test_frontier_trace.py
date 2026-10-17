@@ -384,6 +384,71 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertEqual(footer["drop_count"], 1)
         self.assertTrue(footer["host_evidence_incomplete"])
 
+    def test_delayed_reads_keep_original_objects_not_current_or_equal_requests(self):
+        from dataclasses import dataclass
+        @dataclass
+        class Request:
+            remote: object
+        trace = self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
+        connector = SimpleNamespace(connector_worker=worker)
+        remote = SimpleNamespace(request_id="p", engine_id="prefill")
+        first, second = Request(remote), Request(remote)
+        cls = module.FrontierTrace
+        for step, meta in (("original", first), ("later", second)):
+            cls.bind_nixl_source(connector, SimpleNamespace(frontier_step_id=step,
+                kv_connector_metadata=SimpleNamespace(reqs_to_recv={"same": meta})))
+        descs = SimpleNamespace(shape=(1,))
+        for meta in (second, first):
+            spec = Request(remote)
+            cls.record_nixl_read_source(worker, meta, spec)
+            cls.record_nixl_read(worker, "prepare_begin", "same", "p", "prefill", 0,
+                [[1]], [[2]], descs, descs, None, read_spec=spec)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        reads = [r for r in rows if r["kind"] == "nixl_read"]
+        self.assertEqual([r["source_step_id"] for r in reads], ["later", "original"])
+        self.assertEqual([r["receive_sequence"] for r in reads], [2, 1])
+        self.assertEqual([r["read_sequence"] for r in reads], [3, 5])
+        self.assertTrue(all(r["source_status"] == "observed"
+                            and r["parent_id"] is None
+                            and r["handle_incarnation"] == "unknown" for r in reads))
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
+    def test_nixl_source_conflicts_expiry_and_overflow_remain_unknown(self):
+        class Request:
+            remote = SimpleNamespace(request_id="p", engine_id="prefill")
+        cls = module.FrontierTrace
+        cls.bind_nixl_source(object(), object())
+        cls.record_nixl_read_source(SimpleNamespace(frontier_trace=None), object(),
+                                    object())
+        trace = self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
+        connector = SimpleNamespace(connector_worker=worker)
+        meta, read = Request(), Request()
+        output = SimpleNamespace(frontier_step_id="first",
+            kv_connector_metadata=SimpleNamespace(reqs_to_recv={"r": meta}))
+        cls.bind_nixl_source(connector, output)
+        cls.bind_nixl_source(connector, output)
+        output.frontier_step_id = "conflicting"
+        cls.bind_nixl_source(connector, output)
+        cls.record_nixl_read_source(worker, meta, read)
+        cls.record_nixl_read_source(worker, Request(), Request())
+        trace.capacity = 1
+        output.kv_connector_metadata.reqs_to_recv = {"r": Request()}
+        cls.bind_nixl_source(connector, output)
+        trace.capacity = 10000
+        cls.record_nixl_read_source(worker,
+            output.kv_connector_metadata.reqs_to_recv["r"], Request())
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual(sum(r["kind"] == "nixl_receive_source" for r in rows), 1)
+        self.assertTrue(all("source_step_id" not in r for r in rows
+                            if r["kind"] == "nixl_read_source"))
+        self.assertEqual(rows[-1]["observer_error"], "ValueError")
+        self.assertEqual(rows[-1]["drop_count"], 1)
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
     def test_capacity_drop_keeps_pending_host_scope_and_native_result(self):
         trace = self.worker_trace()
         trace.capacity = 1

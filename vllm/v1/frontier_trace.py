@@ -9,6 +9,7 @@ import socket
 import sys
 import time
 import uuid
+import weakref
 from functools import wraps
 from pathlib import Path
 
@@ -85,6 +86,7 @@ class FrontierTrace:
         self.error = self.flush_error = None
         self.closed = False
         self.shutdown_depth = 0
+        self.nixl_sources = {}
 
     def record(self, kind: str, scheduler_output=None, **fields):
         """Encode engine identities and worker scopes through the same byte cap."""
@@ -271,17 +273,83 @@ class FrontierTrace:
             trace.error = type(error).__name__
             logger.exception("Frontier NIXL binding failed; trace incomplete")
 
+    def _nixl_source(self, obj):
+        entry = self.nixl_sources.get(id(obj))
+        if entry is not None and entry[0]() is obj and entry[1] is not None:
+            return dict(entry[1], **{entry[2]: entry[3]})
+        return {}
+
+    def _record_nixl_source(self, obj, kind, fields, sequence_field):
+        reference = weakref.ref(obj)
+        entry = self.nixl_sources.get(id(obj))
+        if entry is not None and entry[0]() is obj:
+            if entry[1] == fields:
+                return
+            self.nixl_sources[id(obj)] = (reference, None, sequence_field, None)
+            raise ValueError("Conflicting native object source")
+        count = self.count
+        self.record(kind, **fields)
+        if self.count > count:
+            self.nixl_sources[id(obj)] = (reference, fields, sequence_field,
+                                         self.sequence)
+
+    @staticmethod
+    def bind_nixl_source(connector, scheduler_output):
+        """Associate each actual receive object with its original scheduler source."""
+        worker = getattr(connector, "connector_worker", None)
+        trace = getattr(worker, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            parent = scheduler_output.frontier_step_id
+            receives = scheduler_output.kv_connector_metadata.reqs_to_recv
+            for request_id, meta in receives.items():
+                if parent is None:
+                    trace.missing_parents += 1
+                fields = dict(source_step_id=parent, request_id=request_id,
+                              local_engine_id=worker.engine_id,
+                              remote_request_id=meta.remote.request_id,
+                              remote_engine_id=meta.remote.engine_id)
+                trace._record_nixl_source(meta, "nixl_receive_source", fields,
+                                          "receive_sequence")
+        except Exception as error:
+            trace.error = type(error).__name__
+            logger.exception("Frontier NIXL source failed; trace incomplete")
+
+    @staticmethod
+    def record_nixl_read_source(worker, meta, read_spec):
+        """Associate the actual READ object, including delayed-handshake sources."""
+        trace = getattr(worker, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            source = trace._nixl_source(meta)
+            if not source:
+                trace.missing_parents += 1
+            trace._record_nixl_source(read_spec, "nixl_read_source", source,
+                                      "read_sequence")
+        except Exception as error:
+            trace.error = type(error).__name__
+            logger.exception("Frontier NIXL READ source failed; trace incomplete")
+
     @staticmethod
     def record_nixl_read(worker, phase, request_id, remote_request_id,
                          remote_engine_id, remote_rank, local_blocks, remote_blocks,
-                         local_descs, remote_descs, handle, native_error=None):
+                         local_descs, remote_descs, handle, native_error=None,
+                         *, read_spec=None):
         """Record native READ host boundaries without causal or device claims."""
         trace = getattr(worker, "frontier_trace", None)
         if trace is None:
             return
         try:
             trace.missing_parents += 1
+            source = trace._nixl_source(read_spec)
             trace.record("nixl_read", parent_id=None, phase=phase,
+                         source_step_id=source.get("source_step_id"),
+                         receive_sequence=source.get("receive_sequence"),
+                         read_sequence=source.get("read_sequence"),
+                         source_status=("observed" if source.get("source_step_id")
+                                        is not None else "unknown"),
                          local_engine_id=worker.engine_id, request_id=request_id,
                          remote_request_id=remote_request_id,
                          remote_engine_id=remote_engine_id, remote_rank=remote_rank,

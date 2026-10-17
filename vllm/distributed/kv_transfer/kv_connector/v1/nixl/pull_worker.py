@@ -205,6 +205,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 spec.remote_rank
             ]
 
+            if getattr(self, "frontier_trace", None) is not None:
+                FrontierTrace.record_nixl_read_source(self, meta, spec)
             self._read_blocks(
                 read_spec=spec,
                 request_id=req_id,
@@ -324,7 +326,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 FrontierTrace.record_nixl_read(self, "prepare_begin", request_id,
                     remote_request_id, dst_engine_id, remote_rank, local_block_ids,
                     remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
-                    handle)
+                    handle, read_spec=read_spec)
             handle = self.nixl_wrapper.make_prepped_xfer(
                 "READ",
                 local_xfer_side_handle,
@@ -338,20 +340,20 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 FrontierTrace.record_nixl_read(self, "prepare_return", request_id,
                     remote_request_id, dst_engine_id, remote_rank, local_block_ids,
                     remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
-                    handle)
+                    handle, read_spec=read_spec)
 
             # Begin async xfer.
             if getattr(self, "frontier_trace", None) is not None:
                 FrontierTrace.record_nixl_read(self, "submit_begin", request_id,
                     remote_request_id, dst_engine_id, remote_rank, local_block_ids,
                     remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
-                    handle)
+                    handle, read_spec=read_spec)
             self.nixl_wrapper.transfer(handle)
             if getattr(self, "frontier_trace", None) is not None:
                 FrontierTrace.record_nixl_read(self, "submit_return", request_id,
                     remote_request_id, dst_engine_id, remote_rank, local_block_ids,
                     remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
-                    handle)
+                    handle, read_spec=read_spec)
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)
@@ -360,7 +362,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 FrontierTrace.record_nixl_read(self, "setup_error", request_id,
                     remote_request_id, dst_engine_id, remote_rank, local_block_ids,
                     remote_block_ids, local_block_descs_ids, remote_block_descs_ids,
-                    handle, type(e).__name__)
+                    handle, type(e).__name__, read_spec=read_spec)
             # mark all (logical) blocks for this request as invalid
             self._log_failure(
                 failure_type="transfer_setup_failed",
