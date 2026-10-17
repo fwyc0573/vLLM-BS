@@ -167,6 +167,72 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertEqual(footer["observer_error"], "AttributeError")
         self.assertTrue(footer["host_evidence_incomplete"])
 
+    def test_standalone_dummy_never_reuses_retained_sampling_parent(self):
+        trace = self.worker_trace()
+        stale = SimpleNamespace(frontier_step_id="stale", total_num_scheduled_tokens=9)
+        result = object()
+        worker = SimpleNamespace(frontier_trace=trace, model_runner=SimpleNamespace(
+            execute_model_state=SimpleNamespace(scheduler_output=stale)))
+        @module.FrontierTrace.on_worker_call
+        def execute_dummy_batch(worker):
+            return result
+        self.assertIs(execute_dummy_batch(worker), result)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual([r["parent_id"] for r in rows[1:-1]], [None, None])
+        self.assertTrue(all("step_id" not in r for r in rows[1:-1]))
+        self.assertEqual(rows[-1]["missing_parent_count"], 1)
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
+    def test_dummy_dispatch_has_native_host_shapes_but_no_causal_or_graph_claim(self):
+        trace = self.worker_trace()
+        descriptor = SimpleNamespace(num_tokens=8, num_reqs=4, uniform=True,
+                                     has_lora=False, num_active_loras=0)
+        flags = dict(uniform_decode=True, is_profile=False,
+                     is_graph_capturing=True, create_mixed_batch=False)
+        module.FrontierTrace.record_runner_dispatch(
+            SimpleNamespace(frontier_trace=trace), None, SimpleNamespace(name="FULL"),
+            descriptor, 4, False, None, dummy_tokens=[2, 2, 1], dummy_flags=flags)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        row = rows[1]
+        self.assertEqual(row["kind"], "runner_dummy_dispatch")
+        self.assertIsNone(row["parent_id"])
+        self.assertNotIn("step_id", row)
+        self.assertEqual((row["num_tokens_unpadded"], row["num_tokens_padded"]), (5, 8))
+        self.assertEqual(row["dummy_tokens"], [2, 2, 1])
+        self.assertEqual(row["dummy_flags"], flags)
+        self.assertEqual(row["graph_execution"], "unknown")
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
+    def test_dummy_clean_and_observer_failure_preserve_native_return_and_error(self):
+        result, failure = object(), SystemExit(7)
+        @module.FrontierTrace.on_worker_call
+        def execute_dummy_batch(worker):
+            if worker.fail:
+                raise failure
+            return result
+        clean = SimpleNamespace(frontier_trace=None, fail=False)
+        self.assertIs(execute_dummy_batch(clean), result)
+        cls = module.FrontierTrace
+        cls.record_runner_dispatch(clean, object(), object(), object(), 0, False,
+                                   None, dummy_tokens=object(), dummy_flags=object())
+        trace = self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace, fail=False)
+        self.assertIs(execute_dummy_batch(worker), result)
+        cls.record_runner_dispatch(worker, None, object(), object(), 0, False, None,
+                                   dummy_tokens=[1], dummy_flags={})
+        worker.fail = True
+        with self.assertRaises(SystemExit) as raised:
+            execute_dummy_batch(worker)
+        self.assertIs(raised.exception, failure)
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual(footer["observer_error"], "AttributeError")
+        self.assertEqual(footer["native_call_error_count"], 1)
+        self.assertEqual(footer["pending_scopes"], 0)
+        self.assertTrue(footer["host_evidence_incomplete"])
+
     def test_capacity_drop_keeps_pending_host_scope_and_native_result(self):
         trace = self.worker_trace()
         trace.capacity = 1

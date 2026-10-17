@@ -4359,6 +4359,10 @@ class GPUModelRunner(
                     # returns True. before returning early here we call
                     # dummy run to ensure coordinate_batch_across_dp
                     # is called into to avoid out of sync issues.
+                    if self.frontier_trace is not None:
+                        FrontierTrace.record_runner_skip(
+                            self, scheduler_output, "external_launcher_dummy_call"
+                        )
                     self._dummy_run(1)
                 if not has_kv_transfer_group():
                     # Return empty ModelRunnerOutput if no work to do.
@@ -6100,6 +6104,14 @@ class GPUModelRunner(
         num_reqs_padded = (
             batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
         )
+        if self.frontier_trace is not None:
+            FrontierTrace.record_runner_dispatch(
+                self, None, cudagraph_runtime_mode, batch_desc, num_reqs_padded,
+                should_ubatch, None, dummy_tokens=num_scheduled_tokens_list,
+                dummy_flags=dict(uniform_decode=uniform_decode, is_profile=is_profile,
+                                 is_graph_capturing=is_graph_capturing,
+                                 create_mixed_batch=create_mixed_batch),
+            )
         dcp_dummy_context_len = get_dcp_dummy_context_len(
             self.dcp_world_size,
             self.parallel_config.cp_kv_cache_interleave_size,

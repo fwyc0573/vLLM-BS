@@ -198,23 +198,32 @@ class FrontierTrace:
 
     @staticmethod
     def record_runner_dispatch(runner, scheduler_output, cudagraph_mode, batch_desc,
-                               num_reqs_padded, should_ubatch, has_encoder_input):
+                               num_reqs_padded, should_ubatch, has_encoder_input,
+                               *, dummy_tokens=None, dummy_flags=None):
         """Record final host dispatch, not graph capture, replay or completion."""
         trace = getattr(runner, "frontier_trace", None)
         if trace is None:
             return
         try:
-            parent = scheduler_output.frontier_step_id
+            parent = (scheduler_output.frontier_step_id
+                      if scheduler_output is not None else None)
             if parent is None:
                 trace.missing_parents += 1
             descriptor = {key: getattr(batch_desc, key) for key in (
                 "num_tokens", "num_reqs", "uniform", "has_lora", "num_active_loras")}
-            trace.record("runner_graph_dispatch", scheduler_output, parent_id=parent,
+            fields = {}
+            kind = "runner_graph_dispatch"
+            if dummy_tokens is not None:
+                kind = "runner_dummy_dispatch"
+                fields.update(dummy_tokens=dummy_tokens, dummy_flags=dummy_flags,
+                              num_tokens_unpadded=sum(dummy_tokens))
+            trace.record(kind, scheduler_output, parent_id=parent,
                          cudagraph_mode=cudagraph_mode.name,
                          batch_descriptor=descriptor,
                          num_tokens_padded=batch_desc.num_tokens,
                          num_reqs_padded=num_reqs_padded, should_ubatch=should_ubatch,
-                         has_encoder_input=has_encoder_input, graph_execution="unknown")
+                         has_encoder_input=has_encoder_input, graph_execution="unknown",
+                         **fields)
         except Exception as error:
             trace.error = type(error).__name__
             logger.exception("Frontier runner dispatch failed; trace incomplete")
@@ -251,7 +260,7 @@ class FrontierTrace:
                     scheduler_output = (
                         args[0] if args else kwargs.get("scheduler_output")
                     )
-                else:
+                elif native.__name__ == "sample_tokens":
                     scheduler_output = getattr(
                         getattr(worker.model_runner, "execute_model_state", None),
                         "scheduler_output", None)
