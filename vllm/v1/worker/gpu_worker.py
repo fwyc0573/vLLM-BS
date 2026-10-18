@@ -407,6 +407,11 @@ class Worker(WorkerBase):
             # take current memory snapshot
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
             self.requested_memory = request_memory(init_snapshot, self.cache_config)
+            if (getattr(self, "frontier_trace", None)
+                    and self.frontier_trace.startup_memory):
+                FrontierTrace.record_startup(self, "post_distributed_baseline",
+                    snapshot=lambda: FrontierTrace.startup_snapshot(self.init_snapshot),
+                    requested_bytes=lambda: self.requested_memory)
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
                 "worker requested memory: %sGiB", format_gib(self.requested_memory)
@@ -519,7 +524,21 @@ class Worker(WorkerBase):
             self.init_snapshot,
             weights_memory=int(self.model_runner.model_memory_usage),
         ) as profile_result:
+            if (getattr(self, "frontier_trace", None)
+                    and self.frontier_trace.startup_memory):
+                FrontierTrace.record_startup(self, "profile_begin",
+                    before=lambda: FrontierTrace.startup_snapshot(
+                        profile_result.before_profile))
             self.model_runner.profile_run()
+        if getattr(self, "frontier_trace", None) and self.frontier_trace.startup_memory:
+            FrontierTrace.record_startup(self, "profile_return",
+                before=lambda: FrontierTrace.startup_snapshot(
+                    profile_result.before_profile),
+                after=lambda: FrontierTrace.startup_snapshot(
+                    profile_result.after_profile),
+                accounting=lambda: {key: getattr(profile_result, key) for key in (
+                    "torch_peak_increase", "total_consumed", "transient_peak_headroom",
+                    "non_kv_cache_memory", "non_torch_increase", "weights_memory")})
 
         # Profile CUDA graph memory if graphs will be captured.
         # ROCm is included: #44825 moved the profiler to
@@ -565,6 +584,11 @@ class Worker(WorkerBase):
             - cudagraph_memory_estimate_applied
         )
 
+        if getattr(self, "frontier_trace", None) and self.frontier_trace.startup_memory:
+            FrontierTrace.record_startup(self, "graph_estimate_return", counters=True,
+                estimate_bytes=lambda: cudagraph_memory_estimate,
+                applied_estimate_bytes=lambda: cudagraph_memory_estimate_applied,
+                kv_budget_bytes=lambda: self.available_kv_cache_memory_bytes)
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
             "Initial free memory: %s GiB; Requested memory: %f (util), %s GiB",
@@ -671,6 +695,9 @@ class Worker(WorkerBase):
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
+        if getattr(self, "frontier_trace", None) and self.frontier_trace.startup_memory:
+            FrontierTrace.record_startup(self, "kv_begin", counters=True,
+                kv_cache=lambda: kv_cache_config)
 
         # Init kv cache connector here, because it requires
         # `kv_cache_config`.
@@ -694,6 +721,9 @@ class Worker(WorkerBase):
             self.model_runner, "_init_kv_zero_meta"
         ):
             self.model_runner._init_kv_zero_meta()
+        if getattr(self, "frontier_trace", None) and self.frontier_trace.startup_memory:
+            FrontierTrace.record_startup(self, "kv_return", counters=True,
+                num_blocks=lambda: self.cache_config.num_gpu_blocks)
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -733,8 +763,13 @@ class Worker(WorkerBase):
         kernel_warmup(self)
 
         cuda_graph_memory_bytes = 0
+        if getattr(self, "frontier_trace", None) and self.frontier_trace.startup_memory:
+            FrontierTrace.record_startup(self, "capture_begin", counters=True)
         if not self.model_config.enforce_eager:
             cuda_graph_memory_bytes = self.model_runner.capture_model()
+        if getattr(self, "frontier_trace", None) and self.frontier_trace.startup_memory:
+            FrontierTrace.record_startup(self, "capture_return", counters=True,
+                graph_bytes=lambda: cuda_graph_memory_bytes)
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
@@ -871,6 +906,10 @@ class Worker(WorkerBase):
         # intra-op parallelism.
         set_torch_threads_for_runtime()
 
+        if getattr(self, "frontier_trace", None) and self.frontier_trace.startup_memory:
+            FrontierTrace.record_startup(self, "warmup_return", counters=True,
+                language_model=lambda: self.compilation_config.compilation_time,
+                encoder=lambda: self.compilation_config.encoder_compilation_time)
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

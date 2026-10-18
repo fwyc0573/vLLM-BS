@@ -768,3 +768,73 @@ class TestFrontierTrace(unittest.TestCase):
                     self.assertEqual(rows[-1]["observer_error"], "MemoryError")
                 self.assertEqual(tuple(rows[-1][k] for k in self.nixl_footer_fields),
                                  pending)
+
+    def test_startup_load_peak_is_retained_before_native_profiler_exit(self):
+        import ast
+        from contextlib import contextmanager
+        trace = module.FrontierTrace(dict(self.inputs, capacity_bytes=4194304,
+            startup_memory=dict(records=12, bytes=65536)), 1)
+        calls, stats = [], dict.fromkeys(("allocated_bytes.all.current",
+            "allocated_bytes.all.peak", "reserved_bytes.all.current",
+            "reserved_bytes.all.peak"), 100)
+        @contextmanager
+        def profiler():
+            calls.append("entry")
+            yield SimpleNamespace(consumed_memory=25)
+            calls.append("exit")
+            stats["allocated_bytes.all.peak"] = 100
+        def load(**kwargs):
+            calls.append("load")
+            stats["allocated_bytes.all.peak"] = 900
+            return object()
+        def counters(device):
+            self.assertEqual(device, "cuda:3")
+            calls.append("counters")
+            return stats
+        torch = SimpleNamespace(accelerator=SimpleNamespace(memory_stats=counters),
+            cuda=SimpleNamespace(OutOfMemoryError=MemoryError))
+        runner = SimpleNamespace(frontier_trace=trace, device="cuda:3",
+            parallel_config=SimpleNamespace(enable_eplb=False), load_config=object(),
+            vllm_config=object(), model_config=object(), lora_config=None,
+            _setup_eagle3_aux_hidden_state_outputs=lambda: None)
+        path = source.parent / "worker/gpu_model_runner.py"
+        body = next(n for n in ast.walk(ast.parse(path.read_text()))
+                    if isinstance(n, ast.FunctionDef) and n.name == "load_model")
+        body.body = [next(n for n in body.body if isinstance(n, ast.Try))]
+        body.decorator_list, body.returns = [], None
+        ns = dict(DeviceMemoryProfiler=profiler, torch=torch, time=module.time,
+            get_model_loader=lambda _: SimpleNamespace(load_model=load),
+            get_mixture_of_experts_model=lambda _: None,
+            FrontierTrace=module.FrontierTrace)
+        exec(compile(ast.Module([body], []), str(path), "exec"), ns)
+        with patch.dict("sys.modules", torch=torch):
+            ns["load_model"](runner)
+        trace.close()
+        rows = [json.loads(r) for r in trace.path.read_text().splitlines()]
+        self.assertEqual([r.get("label") for r in rows[1:-1]],
+                         ["load_begin", "load_pre_exit", "load_return"])
+        self.assertEqual(rows[2]["allocator"]["allocated_bytes.all.peak"], 900)
+        self.assertEqual(calls, ["entry", "counters", "load", "counters", "exit"])
+        self.assertEqual(runner.model_memory_usage, 25)
+
+    def test_startup_limits_and_errors_are_visible_without_clean_reads(self):
+        cls = module.FrontierTrace
+        cls.record_startup(SimpleNamespace(frontier_trace=None), "load_begin",
+                           counters=True, value=lambda: self.fail("Clean read"))
+        for fault in ("read", "counter", "encode", "subcap", "shared", "duplicate"):
+            trace = cls(dict(self.inputs, startup_memory=dict(records=12, bytes=65536),
+                             capacity_bytes=4194304), 0)
+            trace.startup_bytes = 65536 if fault == "subcap" else 0
+            trace.capacity = 1 if fault == "shared" else trace.capacity
+            def value():
+                if fault == "read":
+                    raise RuntimeError("Scalar read")
+                return object() if fault == "encode" else 1
+            with patch.dict("sys.modules", torch=object()):
+                cls.record_startup(SimpleNamespace(frontier_trace=trace), "load_return",
+                                   counters=fault == "counter", value=value)
+            if fault == "duplicate":
+                cls.record_startup(SimpleNamespace(frontier_trace=trace), "load_return")
+            trace.close()
+            footer = json.loads(trace.path.read_text().splitlines()[-1])
+            self.assertTrue(footer["drop_count"] or footer["observer_error"])

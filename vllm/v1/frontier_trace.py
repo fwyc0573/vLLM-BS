@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 class FrontierTrace:
     """Buffer host records until native shutdown, without controlling execution."""
 
+    startup_order = (
+        "post_distributed_baseline", "load_begin", "load_pre_exit", "load_return",
+        "profile_begin", "profile_return", "graph_estimate_return", "kv_begin",
+        "kv_return", "capture_begin", "capture_return", "warmup_return")
+
     @classmethod
     def from_env(cls, owner, *, worker=None):
         """Read explicit clean/light run inputs from VLLM_FRONTIER_OBSERVER JSON."""
@@ -62,6 +67,12 @@ class FrontierTrace:
             raise ValueError("Observer requires light mode and integer capacity_bytes")
         if inputs["capacity_bytes"] <= 0:
             raise ValueError("Observer capacity_bytes must be positive")
+        self.startup_memory = inputs.get("startup_memory")
+        if self.startup_memory is not None and (self.startup_memory != {
+                "records": 12, "bytes": 65536} or any(
+                type(value) is not int for value in self.startup_memory.values())):
+            raise ValueError("Startup observation requires 12 records / 65536 bytes")
+        self.startup_labels, self.startup_bytes = set(), 0
         self.capacity = inputs["capacity_bytes"]
         instance = uuid.uuid4().hex
         self.identity = {
@@ -112,16 +123,70 @@ class FrontierTrace:
             if kind == "schedule":
                 record["num_scheduled_tokens"] = scheduler_output.num_scheduled_tokens
             encoded = (json.dumps(record) + "\n").encode()
-            if len(self.records) + len(encoded) > self.capacity:
+            startup = kind == "startup_memory"
+            if (len(self.records) + len(encoded) > self.capacity or
+                    (startup and self.startup_bytes + len(encoded) >
+                     self.startup_memory["bytes"])):
                 self.drops += 1
                 if self.drops == 1:
                     logger.warning("Frontier observer buffer full; trace incomplete")
             else:
                 self.records.extend(encoded)
+                self.startup_bytes += len(encoded) if startup else 0
                 self.count += 1
         except Exception as error:
             self.error = type(error).__name__
             logger.exception("Frontier observer record failed; trace incomplete")
+
+    @staticmethod
+    def startup_snapshot(snapshot):
+        return {key: getattr(snapshot, key) for key in (
+            "torch_peak", "torch_allocated", "free_memory", "total_memory",
+            "cuda_memory", "torch_memory", "non_torch_memory", "timestamp")}
+
+    @staticmethod
+    def record_startup(owner, label, *, counters=False, **fields):
+        """Retain native startup accounting; deferred fields stay inside isolation."""
+        trace = getattr(owner, "frontier_trace", None)
+        if trace is None or not trace.startup_memory:
+            return
+        try:
+            ordinal = trace.startup_order.index(label) + 1
+            if label in trace.startup_labels:
+                raise ValueError("Duplicate startup boundary")
+            trace.startup_labels.add(label)
+            fields = {key: value() for key, value in fields.items()}
+            if "kv_cache" in fields:
+                config = fields.pop("kv_cache")
+                packed = False
+                backing = 0
+                for tensor in config.kv_cache_tensors:
+                    if tensor.block_stride <= 0 or not packed:
+                        backing += tensor.size
+                    packed |= tensor.block_stride > 0
+                fields.update(num_blocks=config.num_blocks, backing_bytes=backing)
+            if label in ("kv_return", "capture_begin", "capture_return",
+                         "warmup_return"):
+                from vllm.v1.worker.workspace import current_workspace_manager
+                workspace = current_workspace_manager()
+                fields.update(workspace_bytes=workspace._workspace_size_bytes(
+                    workspace._current_workspaces[0]),
+                    workspace_locked=workspace.is_locked())
+            if counters:
+                import torch
+                stats = torch.accelerator.memory_stats(owner.device)
+                fields["allocator"] = {key: stats[key] for key in (
+                    "allocated_bytes.all.current", "allocated_bytes.all.peak",
+                    "reserved_bytes.all.current", "reserved_bytes.all.peak")}
+            semantics = ("combined_load_window_peak" if label == "load_pre_exit"
+                else "native_profile_window_accounting" if label == "profile_return"
+                else "estimate_and_budget" if label == "graph_estimate_return"
+                else "native_accounting_and_capacity; counters_are_cumulative")
+            trace.record("startup_memory", label=label, ordinal=ordinal,
+                         semantics=semantics, **fields)
+        except Exception as error:
+            trace.error = type(error).__name__
+            logger.exception("Frontier startup observation failed; trace incomplete")
 
     def close(self, native_error=None):
         """Persist once; a missing/failed footer never establishes completeness."""

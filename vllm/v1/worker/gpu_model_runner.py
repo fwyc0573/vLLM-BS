@@ -5454,6 +5454,9 @@ class GPUModelRunner(
 
         try:
             with DeviceMemoryProfiler() as m:
+                if (getattr(self, "frontier_trace", None)
+                        and self.frontier_trace.startup_memory):
+                    FrontierTrace.record_startup(self, "load_begin", counters=True)
                 time_before_load = time.perf_counter()
                 if load_dummy_weights:
                     self.load_config.load_format = "dummy"
@@ -5526,7 +5529,14 @@ class GPUModelRunner(
                     eplb_models += 1
 
                 time_after_load = time.perf_counter()
+                if (getattr(self, "frontier_trace", None)
+                        and self.frontier_trace.startup_memory):
+                    FrontierTrace.record_startup(self, "load_pre_exit", counters=True)
             self.model_memory_usage = m.consumed_memory
+            if (getattr(self, "frontier_trace", None)
+                    and self.frontier_trace.startup_memory):
+                FrontierTrace.record_startup(self, "load_return",
+                    consumed_bytes=lambda: self.model_memory_usage)
         except torch.cuda.OutOfMemoryError as e:
             msg = (
                 "Failed to load model - not enough GPU memory. "
