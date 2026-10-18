@@ -615,9 +615,13 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
+        if self.frontier_trace is not None:
+            self.frontier_trace.record("scheduler_update_begin", scheduler_output)
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        if self.frontier_trace is not None:
+            self.frontier_trace.record("scheduler_update_end", scheduler_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
@@ -723,9 +727,13 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
+        if self.frontier_trace is not None:
+            self.frontier_trace.record("scheduler_update_begin", scheduler_output)
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        if self.frontier_trace is not None:
+            self.frontier_trace.record("scheduler_update_end", scheduler_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
 
         # NOTE(nick): We can either handle the deferred tasks here or save

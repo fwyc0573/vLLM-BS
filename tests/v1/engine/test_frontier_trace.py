@@ -542,6 +542,78 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertEqual((footer["drop_count"], footer["pending_scopes"]), (2, 1))
         self.assertTrue(footer["host_evidence_incomplete"])
 
+    def test_engine_update_boundaries_follow_consumed_output_and_native_return(self):
+        import ast
+        from contextlib import nullcontext
+        class Output(SimpleNamespace):
+            def __getattr__(self, key):
+                raise AssertionError(f"Unexpected detailed source read: {key}")
+        path = source.parent / "engine/core.py"
+        bodies = {n.name: n for n in ast.walk(ast.parse(path.read_text()))
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name in ("step", "step_with_batch_queue")}
+        for name, body in bodies.items():
+            first_context = next(i for i, n in enumerate(body.body)
+                                 if isinstance(n, ast.With))
+            body.body = body.body[first_context - (name != "step"):]
+            body.returns = None
+            for fault in ("normal", "native", "clean", "drop", "observer"):
+                with (tempfile.TemporaryDirectory() as directory,
+                      patch("uuid.uuid4", return_value=SimpleNamespace(hex="engine"))):
+                    trace = (None if fault == "clean" else module.FrontierTrace(
+                        dict(self.inputs, output_dir=directory), 0))
+                    if fault == "drop":
+                        trace.capacity = 1
+                    consumed = Output(frontier_step_id="original",
+                                      total_num_scheduled_tokens=1)
+                    result, model_output = object(), object()
+                    failure = RuntimeError("native")
+                    future = SimpleNamespace(result=lambda: model_output)
+                    def update(output, model):
+                        self.assertIs(output, consumed)
+                        self.assertIs(model, model_output)
+                        clock.return_value = 20
+                        if fault == "native":
+                            raise failure
+                        return result
+                    engine = SimpleNamespace(frontier_trace=trace,
+                        scheduler=SimpleNamespace(update_from_output=update),
+                        capture_iteration_details=nullcontext,
+                        log_error_detail=nullcontext,
+                        _process_aborts_queue=lambda: None,
+                        _attach_iteration_details=lambda *args: None)
+                    namespace = dict(future=future, model_executed=False,
+                        scheduler_output=consumed if name == "step" else object(),
+                        batch_queue=[(future, consumed, future)],
+                        deferred_scheduler_output=None)
+                    exec(compile(ast.Module([body], []), str(path), "exec"), namespace)
+                    serialization = (patch("json.dumps", side_effect=ValueError)
+                                     if fault == "observer" else nullcontext())
+                    with (patch("time.monotonic_ns", return_value=10) as clock,
+                          serialization):
+                        if fault == "native":
+                            with self.assertRaises(RuntimeError) as raised:
+                                namespace[name](engine)
+                            self.assertIs(raised.exception, failure)
+                        else:
+                            self.assertIs(namespace[name](engine)[0], result)
+                    if trace is None:
+                        continue
+                    trace.close()
+                    rows = [json.loads(r) for r in trace.path.read_text().splitlines()]
+                    boundaries = [(r["kind"], r["step_id"],
+                                   r["clock_domain"], r["time_ns"])
+                        for r in rows if r["kind"].startswith("scheduler_update_")]
+                    expected = [("scheduler_update_begin", "original",
+                                 "engine:monotonic", 10)]
+                    if fault == "normal":
+                        expected.append(("scheduler_update_end", "original",
+                                         "engine:monotonic", 20))
+                    if fault in ("drop", "observer"):
+                        expected = []
+                        self.assertTrue(rows[-1]["drop_count"] or
+                                        rows[-1]["observer_error"])
+                    self.assertEqual(boundaries, expected)
     def nixl_native_worker(self):
         import ast
         from collections import defaultdict
