@@ -1494,8 +1494,8 @@ class TestFrontierTrace(unittest.TestCase):
             ["prepare_begin", "prepare_return", "submit_begin", "submit_return"])
         row = rows[2]
         self.assertEqual((row["local_engine_id"], row["remote_engine_id"],
-                          row["remote_rank"], row["native_handle"]),
-                         ("decode", "prefill", 3, 17))
+                          row["remote_rank"], row["native_handle_object_id"]),
+                         ("decode", "prefill", 3, id(17)))
         self.assertEqual(row["local_block_counts"], [2, 0])
         self.assertEqual(row["descriptor_shapes"], [[4], [4]])
         self.assertIsNone(row["parent_id"])
@@ -1699,18 +1699,62 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertTrue(all(r["parent_id"] is None for r in transfers))
         self.assertTrue(rows[-1]["host_evidence_incomplete"])
 
+    def test_nixl_opaque_handle_lifetime_records_remain_json_serializable(self):
+        class Request:
+            remote = SimpleNamespace(request_id="p", engine_id="prefill")
+
+        class nixl_xfer_handle:
+            def __str__(self):
+                raise AssertionError("A native handle must not be stringified")
+
+            __repr__ = __str__
+
+        cls = module.FrontierTrace
+        trace = self.worker_trace()
+        trace.capacity = 100000
+        worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
+        meta, read, handle = Request(), Request(), nixl_xfer_handle()
+        cls.bind_nixl_source(SimpleNamespace(connector_worker=worker),
+            SimpleNamespace(frontier_step_id="original", kv_connector_metadata=
+                            SimpleNamespace(reqs_to_recv={"r": meta})))
+        cls.record_nixl_read_source(worker, meta, read)
+        descs = SimpleNamespace(shape=(2,))
+        with patch.object(module.logger, "exception"):
+            for phase in ("prepare_return", "submit_begin", "submit_return"):
+                cls.record_nixl_read(worker, phase, "r", "p", "prefill", 0,
+                    [[1]], [[2]], descs, descs, handle, read_spec=read)
+            cls.record_nixl_completion(worker, "done_observed", "r", handle,
+                                       native_state="DONE")
+            cls.record_nixl_completion(worker, "release_return", "r", handle)
+        self.assertIsNone(trace.error)
+        trace.close()
+        rows = [row for row in map(json.loads, trace.path.read_text().splitlines())
+                if row["kind"] in ("nixl_read", "nixl_completion")]
+        self.assertEqual(len(rows), 5)
+        self.assertEqual({row["source_step_id"] for row in rows}, {"original"})
+        self.assertEqual({row["local_engine_id"] for row in rows}, {"decode"})
+        self.assertEqual({row["remote_engine_id"] for row in rows}, {"prefill"})
+        self.assertNotEqual(rows[0]["handle_incarnation"], "unknown")
+        self.assertEqual(len({row["handle_incarnation"] for row in rows}), 1)
+        self.assertTrue(all(row["native_handle_object_id"] == id(handle)
+                            and row["process_instance"] ==
+                            trace.identity["process_instance"] for row in rows))
+        self.assertTrue(all("native_handle" not in row for row in rows))
+        self.assertEqual(trace.nixl_transfers, {})
+
     def test_unproven_prepare_never_recovers_through_numeric_reuse(self):
         class Request:
             remote = SimpleNamespace(request_id="p", engine_id="prefill")
         cls = module.FrontierTrace
         for capacity in (1, 100000):
+            handle = object()
             trace = self.worker_trace()
             trace.capacity = capacity
             worker = SimpleNamespace(frontier_trace=trace, engine_id="decode")
             descs = SimpleNamespace(shape=(1,))
             cls.record_nixl_read(worker, "prepare_return", "r", "p", "prefill", 0,
-                [[1]], [[2]], descs, descs, 7)
-            cls.record_nixl_completion(worker, "failure_cleanup_begin", "r", 7)
+                [[1]], [[2]], descs, descs, handle)
+            cls.record_nixl_completion(worker, "failure_cleanup_begin", "r", handle)
             trace.capacity = 100000
             meta, read = Request(), Request()
             cls.bind_nixl_source(SimpleNamespace(connector_worker=worker),
@@ -1718,8 +1762,8 @@ class TestFrontierTrace(unittest.TestCase):
                                 SimpleNamespace(reqs_to_recv={"r": meta})))
             cls.record_nixl_read_source(worker, meta, read)
             cls.record_nixl_read(worker, "prepare_return", "r", "p", "prefill", 0,
-                [[1]], [[2]], descs, descs, 7, read_spec=read)
-            cls.record_nixl_completion(worker, "done_observed", "r", 7)
+                [[1]], [[2]], descs, descs, handle, read_spec=read)
+            cls.record_nixl_completion(worker, "done_observed", "r", handle)
             trace.close()
             rows = list(map(json.loads, trace.path.read_text().splitlines()))
             self.assertEqual(rows[-2]["handle_incarnation"], "unknown")
@@ -2092,7 +2136,8 @@ class TestFrontierTrace(unittest.TestCase):
         info = SimpleNamespace(remote_block_size=1,
                                remote_physical_blocks_per_logical=1)
         worker = SimpleNamespace(frontier_trace=trace, engine_id="decode", world_size=1,
-            state="DONE", faults={}, handles=iter((7, 8)), calls=[], failures=[],
+            state="DONE", faults={}, handles=iter((object(), object())),
+            calls=[], failures=[],
             _is_hma_required=False, _recving_metadata={"r": Request()},
             _invalid_block_ids=SimpleQueue(), _failed_recv_reqs=SimpleQueue(),
             _recving_transfers=defaultdict(list),
@@ -2142,6 +2187,40 @@ class TestFrontierTrace(unittest.TestCase):
         worker.frontier_trace.close()
         return [json.loads(r) for r in
                 worker.frontier_trace.path.read_text().splitlines()]
+
+    def test_native_opaque_handle_reuse_keeps_object_and_new_incarnation(self):
+        worker, read = self.nixl_native_worker()
+        handle = object()
+        worker.handles = iter((handle, handle))
+        with patch.object(worker.nixl_wrapper, "transfer",
+                          wraps=worker.nixl_wrapper.transfer) as transfer:
+            for _ in range(2):
+                worker._read_blocks(read, "prefill", "r", "p", 11, 12)
+                self.assertIs(worker._recving_transfers["r"][0], handle)
+                self.assertIs(transfer.call_args.args[0], handle)
+                worker.state = "PROC"
+                self.assertEqual(worker._pop_done_transfers(
+                    worker._recving_transfers), set())
+                self.assertIs(worker._recving_transfers["r"][0], handle)
+                worker.state = "DONE"
+                self.assertEqual(worker._pop_done_transfers(
+                    worker._recving_transfers), {"r"})
+                self.assertEqual(worker._recving_transfers, {})
+                self.assertEqual(worker.frontier_trace.nixl_transfers, {})
+        self.assertEqual(worker.calls, 2 * ["prepare", "submit", "check", "check",
+                                           "telemetry", "statistics", "release"])
+        rows = self.nixl_native_rows(worker)
+        events = [row for row in rows if row["kind"] in
+                  ("nixl_read", "nixl_completion")]
+        prepares = [row for row in events if row["phase"] == "prepare_return"]
+        self.assertEqual(len(prepares), 2)
+        self.assertNotEqual(prepares[0]["handle_incarnation"],
+                            prepares[1]["handle_incarnation"])
+        for row in events:
+            expected = None if row["phase"] == "prepare_begin" else id(handle)
+            self.assertEqual(row["native_handle_object_id"], expected)
+            self.assertEqual(row["source_step_id"], "original")
+        self.assertIsNone(rows[-1]["observer_error"])
 
     def test_native_completion_faults_preserve_order_pending_and_exception(self):
         cases = (

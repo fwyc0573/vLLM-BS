@@ -848,8 +848,10 @@ class FrontierTrace:
                           prepare_sequence=entry["prepare_sequence"] if entry else None,
                           handle_incarnation=entry["handle_incarnation"] if entry
                           else "unknown")
+            # The row's process_instance scopes this Python object identity.
             sequence = self.record(kind, parent_id=None, phase=phase,
-                                   native_handle=handle, **fields)
+                native_handle_object_id=None if handle is None else id(handle),
+                **fields)
             if preparing and sequence is not None:
                 self.nixl_prepare_unobserved = unobserved
                 self.nixl_transfers[key] = None
