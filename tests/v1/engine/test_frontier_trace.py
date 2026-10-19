@@ -2628,6 +2628,75 @@ class TestFrontierTrace(unittest.TestCase):
                 if fault == "read":
                     self.assertEqual(trace.error, "AttributeError")
 
+    def test_frontend_initialization_and_native_shutdown_never_claim_engine_owner(self):
+        import ast
+        path = source.parent / "engine/core_client.py"
+        tree = ast.parse(path.read_text())
+        binding = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                       and ast.unparse(n.value) ==
+                       "FrontierTrace.from_env(None, frontend=self)")
+        owner = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "MPClient")
+        shutdown = next(n for n in owner.body if isinstance(n, ast.FunctionDef)
+                        and n.name == "shutdown")
+        faults = (None, "clean", "read", "record", "flush", "native")
+        for fault in faults:
+            with self.subTest(fault=fault):
+                calls = []
+                native_error = RuntimeError("native shutdown")
+                def stop(*, timeout):
+                    calls.append(("stop", timeout))
+                    if fault == "native":
+                        raise native_error
+                class Resources:
+                    engine_manager = SimpleNamespace(shutdown=stop)
+                    def __call__(self):
+                        calls.append("resources")
+                frontend = SimpleNamespace(core_engines=[b"\x02\x00", b"\x03\x00"],
+                    engine_ranks_managed=[2, 3], client_index=5, client_count=8,
+                    resources=Resources(), _finalizer=SimpleNamespace(
+                        detach=lambda: object()))
+                if fault in ("read", "clean"):
+                    del frontend.core_engines
+                inputs = dict(self.inputs, mode="clean" if fault == "clean" else "light")
+                namespace = dict(self=frontend, FrontierTrace=module.FrontierTrace,
+                    logger=SimpleNamespace(info=lambda *a: None, info_once=lambda *a: None))
+                with patch.dict(module.os.environ,
+                                {"VLLM_FRONTIER_OBSERVER": json.dumps(inputs)},
+                                clear=True), self.assertLogs(module.logger, "INFO") as logs:
+                    exec(compile(ast.Module([binding], []), str(path), "exec"), namespace)
+                    module.logger.info("test initialization completed")
+                trace = frontend.frontier_trace
+                if fault in ("clean", "read"):
+                    self.assertIsNone(trace)
+                else:
+                    self.assertIsNone(trace.manifest["engine_request_owner"])
+                    self.assertEqual(trace.manifest["coverage"],
+                                     "frontend_host_transport_only")
+                    self.assertEqual(trace.manifest["managed_engine_ids"], ["0200", "0300"])
+                    self.assertEqual(trace.manifest["managed_engine_ranks"], [2, 3])
+                    self.assertIn("coverage=frontend_host_transport_only", logs.output[0])
+                    if fault == "record":
+                        with patch.object(module.json, "dumps", side_effect=ValueError):
+                            trace.record("frontend")
+                    if fault == "flush":
+                        trace.path.write_text("existing evidence")
+                exec(compile(ast.Module([shutdown], []), str(path), "exec"), namespace)
+                if fault == "native":
+                    with self.assertRaises(RuntimeError) as raised:
+                        namespace["shutdown"](frontend, timeout=3.0)
+                    self.assertIs(raised.exception, native_error)
+                else:
+                    self.assertIsNone(namespace["shutdown"](frontend, timeout=3.0))
+                self.assertEqual(calls, [("stop", 3.0)] +
+                                 ([] if fault == "native" else ["resources"]))
+                if trace is not None and fault != "flush":
+                    footer = json.loads(trace.path.read_text().splitlines()[-1])
+                    self.assertNotIn("engine_trace_complete", footer)
+                    self.assertFalse(footer["run_verified"])
+                    self.assertEqual(footer["frontend_trace_incomplete"],
+                                     fault in ("native", "record"))
+
     def test_pending_deferred_list_prevents_complete_footer(self):
         trace = module.FrontierTrace(self.inputs, 0)
         scheduler, request, blocks, calls, _ = self.release_scheduler(trace)

@@ -37,7 +37,7 @@ class FrontierTrace:
         "kv_return", "capture_begin", "capture_return", "warmup_return")
 
     @classmethod
-    def from_env(cls, owner, *, worker=None):
+    def from_env(cls, owner, *, worker=None, frontend=None):
         """Read explicit clean/light run inputs from VLLM_FRONTIER_OBSERVER JSON."""
         trace = None
         try:
@@ -68,6 +68,12 @@ class FrontierTrace:
                             for name, group in observed.items()},
                     sampling_parent_transport=("v2_unsupported" if
                         worker.use_v2_model_runner else "v1_retained_scheduler_output"))
+            if frontend is not None:
+                trace.manifest.update(
+                    coverage="frontend_host_transport_only", engine_request_owner=None,
+                    client_index=frontend.client_index, client_count=frontend.client_count,
+                    managed_engine_ids=[engine.hex() for engine in frontend.core_engines],
+                    managed_engine_ranks=list(frontend.engine_ranks_managed))
             _log_info(
                 "Frontier observer initialized: path=%s process_instance=%s "
                 "coverage=%s engine_request_owner=%s",
@@ -81,7 +87,7 @@ class FrontierTrace:
             )
             return None
 
-    def __init__(self, inputs: dict, engine_request_owner: int):
+    def __init__(self, inputs: dict, engine_request_owner: int | None):
         if inputs["mode"] != "light" or type(inputs["capacity_bytes"]) is not int:
             raise ValueError("Observer requires light mode and integer capacity_bytes")
         if inputs["capacity_bytes"] <= 0:
@@ -443,6 +449,10 @@ class FrontierTrace:
                                               or self.deferred_free_sources),
                           "pending_deferred_frees": len(self.deferred_free_sources),
                           "run_verified": False}
+                if self.manifest["coverage"] == "frontend_host_transport_only":
+                    footer.pop("engine_trace_complete")
+                    footer["frontend_trace_incomplete"] = not normal or bool(
+                        self.drops or self.error)
                 if self.manifest["coverage"] == "worker_host_transport_only":
                     footer.pop("engine_trace_complete")
                     footer.update(
