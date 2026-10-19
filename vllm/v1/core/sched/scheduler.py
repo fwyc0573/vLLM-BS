@@ -53,6 +53,7 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.frontier_trace import FrontierTrace
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
@@ -1043,6 +1044,13 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
                 )
+                if load_kv_async:
+                    FrontierTrace.record_scheduler_request(
+                        self, "remote_reservation", request, new_blocks=new_blocks,
+                        num_new_tokens=num_new_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        reserved_blocks=reserved_blocks,
+                    )
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
@@ -1110,6 +1118,9 @@ class Scheduler(SchedulerInterface):
                                 num_computed_tokens,
                             )
                         )
+                    FrontierTrace.record_scheduler_request(
+                        self, "remote_wait", request,
+                    )
                     continue
 
                 self.running.append(request)

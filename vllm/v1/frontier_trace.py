@@ -180,6 +180,35 @@ class FrontierTrace:
                 logger.exception("Frontier observer record failed; trace incomplete")
 
     @staticmethod
+    def record_scheduler_request(scheduler, phase, request, **fields):
+        """Observe request state without assigning an unavailable output parent."""
+        trace = getattr(scheduler, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            pool = scheduler.kv_cache_manager.block_pool
+            params = request.kv_transfer_params or {}
+            if "new_blocks" in fields:
+                blocks = fields.pop("new_blocks")
+                fields.update(allocated=blocks is not None, new_block_ids=(
+                    [[block.block_id for block in group] for group in blocks.blocks]
+                    if blocks is not None else None))
+            return trace.record(
+                "scheduler_request", phase=phase, parent_id=None,
+                request_id=request.request_id, request_status=request.status.name,
+                local_engine_id=getattr(scheduler.connector, "engine_id", None),
+                remote_engine_id=params.get("remote_engine_id"),
+                remote_request_id=params.get("remote_request_id"),
+                num_computed_tokens=request.num_computed_tokens,
+                sched_step_seq=scheduler.sched_step_seq,
+                processed_step_seq=scheduler.processed_step_seq,
+                num_gpu_blocks=pool.num_gpu_blocks,
+                free_blocks=pool.free_block_queue.num_free_blocks, **fields)
+        except Exception as error:
+            trace.error = type(error).__name__
+            _log_info("Frontier scheduler observation failed: %s", trace.error)
+
+    @staticmethod
     def begin_forward(runner, scheduler_output):
         """Admit a source-parented stream interval before allocating its events."""
         trace = getattr(runner, "frontier_trace", None)

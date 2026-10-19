@@ -2301,3 +2301,128 @@ class TestFrontierTrace(unittest.TestCase):
             trace.close()
             footer = json.loads(trace.path.read_text().splitlines()[-1])
             self.assertTrue(footer["drop_count"] or footer["observer_error"])
+
+    def test_scheduler_reservation_and_wait_observe_actual_native_bodies(self):
+        import ast
+        from enum import Enum
+        path = source.parent / "core/sched/scheduler.py"
+        tree = ast.parse(path.read_text())
+        allocation = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                          and isinstance(n.value, ast.Call)
+                          and any(k.arg == "delay_cache_blocks"
+                                  for k in n.value.keywords))
+        owner = next(n for n in ast.walk(tree)
+                     if isinstance(getattr(n, "body", None), list)
+                     and allocation in n.body)
+        index = owner.body.index(allocation)
+        wait = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
+                    and ast.unparse(n.test) == "load_kv_async"
+                    and isinstance(n.body[0], ast.Assign)
+                    and ast.unparse(n.body[0].targets[0]) == "request.status")
+        status = Enum("Status", "WAITING WAITING_FOR_REMOTE_KVS")
+        faults = (None, "off", "record", "read", "capacity", "native")
+        for fault, allocated in product(faults, (False, True)):
+            with self.subTest(fault=fault, allocated=allocated):
+                trace = module.FrontierTrace(self.inputs, 0)
+                trace.capacity = 1 if fault == "capacity" else 100000
+                blocks = (SimpleNamespace(blocks=([SimpleNamespace(block_id=2)], []))
+                          if allocated else None)
+                request = type("Request", (), {})()
+                request.__dict__.update(request_id="d", status=status.WAITING,
+                    num_computed_tokens=0, kv_transfer_params=dict(
+                        remote_engine_id="p-engine", remote_request_id="p"))
+                calls, skipped = [], []
+                native_error = RuntimeError("native allocation")
+                def allocate(*args, **kwargs):
+                    calls.append((args, kwargs))
+                    if fault == "native":
+                        raise native_error
+                    return blocks
+                pool = SimpleNamespace(num_gpu_blocks=5,
+                    free_block_queue=SimpleNamespace(
+                        num_free_blocks=3 if allocated else 4))
+                scheduler = SimpleNamespace(
+                    frontier_trace=None if fault == "off" else trace,
+                    connector=SimpleNamespace(engine_id="d-engine"),
+                    kv_cache_manager=SimpleNamespace(
+                        block_pool=object() if fault == "read" else pool,
+                        allocate_slots=allocate),
+                    sched_step_seq=7, processed_step_seq=6, running=[],
+                    scheduler_reserve_full_isl=False, _inflight_prefills=set(),
+                    needs_kv_cache_zeroing=False)
+                namespace = dict(self=scheduler, request=request, load_kv_async=True,
+                    num_new_tokens=0, num_new_local_computed_tokens=0,
+                    new_computed_blocks=object(), effective_lookahead_tokens=0,
+                    num_external_computed_tokens=8, num_encoder_tokens=0,
+                    reserved_blocks=1, num_computed_tokens=8, RequestStatus=status,
+                    step_skipped_waiting=SimpleNamespace(
+                        prepend_request=skipped.append),
+                    FrontierTrace=module.FrontierTrace)
+                function = ast.parse("def allocate_request():\n    pass").body[0]
+                function.body = owner.body[index:index + 2] + [
+                    ast.Return(ast.Name("new_blocks", ast.Load()))]
+                function2 = ast.parse("def wait_for_remote():\n    pass").body[0]
+                function2.body = wait.body[:-1]
+                exec(compile(ast.fix_missing_locations(ast.Module(
+                    [function, function2], [])), str(path), "exec"), namespace)
+                recording = (patch.object(trace, "record",
+                             side_effect=RuntimeError("observer"))
+                             if fault == "record" else
+                             patch.object(trace, "record", wraps=trace.record))
+                with recording:
+                    if fault == "native":
+                        with self.assertRaises(RuntimeError) as raised:
+                            namespace["allocate_request"]()
+                        self.assertIs(raised.exception, native_error)
+                    else:
+                        self.assertIs(namespace["allocate_request"](), blocks)
+                        if allocated:
+                            namespace["wait_for_remote"]()
+                self.assertEqual(len(calls), 1)
+                self.assertIs(calls[0][0][0], request)
+                self.assertEqual(calls[0][1]["reserved_blocks"], 1)
+                self.assertTrue(calls[0][1]["delay_cache_blocks"])
+                self.assertEqual(skipped,
+                    [request] if allocated and fault != "native" else [])
+                rows = list(map(json.loads, trace.records.splitlines()))
+                if fault is None:
+                    self.assertEqual([r["phase"] for r in rows],
+                        ["remote_reservation", "remote_wait"] if allocated
+                        else ["remote_reservation"])
+                    self.assertEqual(rows[0]["allocated"], allocated)
+                    self.assertEqual(rows[0]["new_block_ids"],
+                                     [[2], []] if allocated else None)
+                    self.assertEqual(rows[0]["free_blocks"], 3 if allocated else 4)
+                    self.assertEqual(rows[0]["remote_request_id"], "p")
+                    self.assertEqual(rows[0]["sched_step_seq"], 7)
+                    self.assertIsNone(rows[0]["parent_id"])
+                    self.assertNotIn("step_id", rows[0])
+                    if allocated:
+                        self.assertEqual(rows[1]["request_status"],
+                                         "WAITING_FOR_REMOTE_KVS")
+                        self.assertEqual(rows[1]["num_computed_tokens"], 8)
+                else:
+                    self.assertEqual(rows, [])
+                    if fault == "record":
+                        self.assertEqual(trace.error, "RuntimeError")
+                    if fault == "read":
+                        self.assertEqual(trace.error, "AttributeError")
+                    if fault == "capacity":
+                        self.assertGreater(trace.drops, 0)
+
+    def test_engine_shares_its_existing_recorder_with_scheduler(self):
+        import ast
+        tree = ast.parse((source.parent / "engine/core.py").read_text())
+        binding = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
+                       and any(isinstance(s, ast.Assign) and
+                           ast.unparse(s.targets[0]) == "self.scheduler.frontier_trace"
+                           for s in n.body))
+        for recorder in (None, self.worker_trace()):
+            scheduler = SimpleNamespace()
+            engine = SimpleNamespace(frontier_trace=recorder, scheduler=scheduler)
+            exec(compile(ast.Module([binding], []), "engine/core.py", "exec"),
+                 {"self": engine})
+            if recorder is None:
+                self.assertFalse(hasattr(scheduler, "frontier_trace"))
+            else:
+                self.assertIs(scheduler.frontier_trace, recorder)
