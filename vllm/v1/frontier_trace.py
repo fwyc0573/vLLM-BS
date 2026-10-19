@@ -847,6 +847,22 @@ class FrontierTrace:
             logger.exception("Frontier NIXL observation failed; trace incomplete")
 
     @staticmethod
+    def record_nixl_send(worker, phase, request_id, **fields):
+        """Distinguish actual P notifications from native lease expiry."""
+        trace = getattr(worker, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            trace.missing_parents += 1
+            trace.record("nixl_send", parent_id=None, phase=phase,
+                         request_id=request_id, local_engine_id=worker.engine_id,
+                         tp_rank=worker.tp_rank, producer_tp_size=worker.world_size,
+                         **fields)
+        except Exception as error:
+            trace.error = type(error).__name__
+            _log_info("Frontier P notification observation failed: %s", trace.error)
+
+    @staticmethod
     def record_nixl_completion(worker, phase, request_id, handle,
                                *, native_state=None, native_error=None, failed=None):
         """Record native DONE or receive reporting, not device/scheduler readiness."""

@@ -2545,6 +2545,89 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertNotEqual(rows[1]["block_list_id"], rows[2]["block_list_id"])
         self.assertEqual(calls, [list(reversed(other)), list(reversed(blocks))])
 
+    def test_native_p_notifications_and_expiry_keep_distinct_completion_causes(self):
+        import ast
+        from collections import defaultdict
+        from queue import SimpleQueue
+        root = source.parents[1] / "distributed/kv_transfer/kv_connector/v1/nixl"
+        names = (("pull_worker.py", "_get_new_notifs"),
+                 ("base_worker.py", "get_finished"))
+        faults = (None, "off", "record", "read", "capacity", "native")
+        for cause, fault in product(("consumers", "expiry"), faults):
+            with self.subTest(cause=cause, fault=fault):
+                trace = self.worker_trace()
+                trace.capacity = 1 if fault == "capacity" else 100000
+                notifications = [[b"HB:p", b"unknown:4", b"p:4"],
+                                 [b"p:4"] if cause == "consumers" else []]
+                calls, heartbeats, expired = [], [], []
+                native_error = RuntimeError("native notifications")
+                def get_notifs():
+                    calls.append("notifications")
+                    if fault == "native":
+                        raise native_error
+                    return {"native-peer": notifications.pop(0)}
+                worker = SimpleNamespace(frontier_trace=None if fault == "off" else
+                    trace, engine_id="p-engine", tp_rank=1, world_size=2,
+                    transfer_topo=SimpleNamespace(tp_ratio=lambda n: -n // 2),
+                    nixl_wrapper=SimpleNamespace(get_new_notifs=get_notifs),
+                    _handle_heartbeat=heartbeats.append, _reqs_to_process={"p"},
+                    _reqs_to_send={"p": 20.0}, _recving_transfers={},
+                    consumer_notification_counts_by_req=defaultdict(int),
+                    _failed_recv_reqs=SimpleQueue(),
+                    _pop_done_transfers=lambda transfers: set(),
+                    _sync_device_after_mamba_recv=lambda *args: None,
+                    xfer_stats=SimpleNamespace(record_kv_expired_req=lambda:
+                                               expired.append("p")))
+                if fault == "read":
+                    del worker.tp_rank
+                namespace = dict(FrontierTrace=module.FrontierTrace, ReqId=str,
+                    defaultdict=defaultdict, logger=module.logger,
+                    time=SimpleNamespace(perf_counter=lambda: 21.0))
+                for filename, name in names:
+                    path = root / filename
+                    node = next(n for n in ast.walk(ast.parse(path.read_text()))
+                                if isinstance(n, ast.FunctionDef) and n.name == name)
+                    exec(compile(ast.Module([node], []), str(path), "exec"), namespace)
+                    setattr(worker, name, namespace[name].__get__(worker))
+                with patch.object(trace, "record", side_effect=(
+                        RuntimeError("observer") if fault == "record" else None),
+                        wraps=trace.record):
+                    if fault == "native":
+                        with self.assertRaises(RuntimeError) as raised:
+                            worker._get_new_notifs()
+                        self.assertIs(raised.exception, native_error)
+                    else:
+                        self.assertEqual(worker._get_new_notifs(), set())
+                        self.assertEqual(worker.consumer_notification_counts_by_req,
+                                         {"p": 1})
+                        self.assertEqual(worker._reqs_to_process, {"p"})
+                        # The real method logs tp_rank before observer access.
+                        worker.tp_rank = 1
+                        self.assertEqual(worker.get_finished(), ({"p"}, set()))
+                        self.assertEqual(worker._reqs_to_process, set())
+                        self.assertEqual(worker._reqs_to_send, {})
+                        self.assertEqual(worker.consumer_notification_counts_by_req, {})
+                self.assertEqual(len(calls), 1 if fault == "native" else 2)
+                self.assertEqual(heartbeats, [] if fault == "native" else ["p"])
+                self.assertEqual(expired, ["p"] if cause == "expiry" and
+                                 fault != "native" else [])
+                rows = list(map(json.loads, trace.records.splitlines()))
+                if fault is None:
+                    self.assertEqual([r["phase"] for r in rows],
+                        ["consumer_notification", "consumer_notification",
+                         "consumers_finished"] if cause == "consumers" else
+                        ["consumer_notification", "lease_expired"])
+                    self.assertEqual(rows[0]["notification_count"], 1)
+                    self.assertEqual(rows[0]["consumers_per_producer"], 2)
+                    self.assertTrue(all(r["parent_id"] is None for r in rows))
+                    if cause == "expiry":
+                        self.assertEqual((rows[-1]["lease_deadline"],
+                                          rows[-1]["observed_now"]), (20.0, 21.0))
+                if fault in ("off", "record", "capacity", "native"):
+                    self.assertEqual(rows, [])
+                if fault == "read":
+                    self.assertEqual(trace.error, "AttributeError")
+
     def test_pending_deferred_list_prevents_complete_footer(self):
         trace = module.FrontierTrace(self.inputs, 0)
         scheduler, request, blocks, calls, _ = self.release_scheduler(trace)

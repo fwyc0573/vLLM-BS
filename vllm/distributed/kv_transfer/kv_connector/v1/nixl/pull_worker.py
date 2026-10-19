@@ -421,6 +421,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 )
 
                 self.consumer_notification_counts_by_req[req_id] += 1
+                FrontierTrace.record_nixl_send(
+                    self, "consumer_notification", req_id,
+                    consumer_tp_size=n_consumers,
+                    consumers_per_producer=consumers_per_producer,
+                    notification_count=self.consumer_notification_counts_by_req[req_id],
+                )
                 # Wait all consumers (D) to be done reading before freeing.
                 if (
                     self.consumer_notification_counts_by_req[req_id]
@@ -430,4 +436,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     del self.consumer_notification_counts_by_req[req_id]
                     self._reqs_to_process.remove(req_id)
                     self._reqs_to_send.pop(req_id, None)
+                    FrontierTrace.record_nixl_send(
+                        self, "consumers_finished", req_id,
+                        notification_count=consumers_per_producer,
+                    )
         return notified_req_ids

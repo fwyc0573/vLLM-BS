@@ -2175,6 +2175,11 @@ class NixlBaseConnectorWorker:
             self._reqs_to_process.remove(req_id)
             del self._reqs_to_send[req_id]
             done_sending.add(req_id)
+            FrontierTrace.record_nixl_send(
+                self, "lease_expired", req_id, notification_count=count,
+                lease_deadline=expires, observed_now=now,
+                lease_clock="perf_counter_seconds",
+            )
 
         if getattr(self, "frontier_trace", None) is not None:
             for req_id in done_recving:
