@@ -591,14 +591,140 @@ class TestFrontierTrace(unittest.TestCase):
         timings = {r["forward_id"]: r for r in rows
                    if r["kind"] == "runner_forward_device"}
         ready = [r for r in rows if r["kind"] == "runner_async_output_ready"]
+        returned = [r for r in rows if r["kind"] == "runner_async_output_return"]
         self.assertEqual([r["step_id"] for r in ready], ["p1", "p0"])
+        self.assertEqual([r["step_id"] for r in returned], ["p1", "p0"])
         self.assertEqual(len(timings), 2)
-        for row in ready:
+        for row in ready + returned:
             timed = timings[row["forward_id"]]
             self.assertEqual(timed["step_id"], row["step_id"])
             self.assertEqual(timed["scope_id"], row["forward_scope_id"])
             self.assertNotEqual(timed["scope_id"], row["scope_id"])
         self.assertEqual(sorted(r["stream_id"] for r in timings.values()), [1, 2])
+
+    def test_forward_host_boundaries_exclude_event_record_work(self):
+        trace = self.worker_trace()
+        fixture = self.forward_fixture(trace)
+        parent = SimpleNamespace(frontier_step_id="p", total_num_scheduled_tokens=1)
+        original_record, event_type = trace.record, fixture.torch.cuda.Event
+        with patch.object(module.time, "monotonic_ns", return_value=10) as clock:
+            def record(kind, *args, **kwargs):
+                result = original_record(kind, *args, **kwargs)
+                if kind == "runner_forward_begin":
+                    clock.return_value = 20
+                return result
+            def event(**kwargs):
+                value = event_type(**kwargs)
+                native = value.record
+                def timed_record(stream):
+                    clock.return_value += 10
+                    native(stream)
+                value.record = timed_record
+                return value
+            def model(**kwargs):
+                clock.return_value = 100
+                return fixture.result
+            fixture.torch.cuda.Event = event
+            fixture.worker.model_runner._model_forward = model
+            with patch.object(trace, "record", side_effect=record), \
+                    patch.dict("sys.modules", torch=fixture.torch):
+                self.assertIs(fixture.execute(fixture.worker, parent), fixture.result)
+            fixture.events[1].ready = True
+            trace.collect_forward_events()
+        rows = list(map(json.loads, trace.records.splitlines()))
+        begin = next(r for r in rows if r["kind"] == "runner_forward_begin")
+        device = next(r for r in rows if r["kind"] == "runner_forward_device")
+        self.assertNotIn("model_forward_call_host_ns", begin)
+        self.assertEqual(device["model_forward_call_host_ns"], 30)
+        self.assertEqual(device["forward_start_record_host_ns"], 20)
+        self.assertEqual(device["model_forward_return_host_ns"], 100)
+        self.assertEqual(device["forward_end_record_host_ns"], 110)
+
+    def test_sample_boundary_follows_native_context_and_preserves_failures(self):
+        import ast
+        from contextlib import contextmanager
+        path = source.parent / "worker/gpu_model_runner.py"
+        runner = next(n for n in ast.parse(path.read_text()).body
+                      if isinstance(n, ast.ClassDef) and n.name == "GPUModelRunner")
+        body = next(n for n in runner.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "sample_tokens")
+        start = next(i for i, n in enumerate(body.body) if isinstance(n, ast.With))
+        end = next(i for i, n in enumerate(body.body) if isinstance(n, ast.Expr)
+                   and isinstance(n.value, ast.Call)
+                   and isinstance(n.value.func, ast.Attribute)
+                   and n.value.func.attr == "_update_states_after_model_execute")
+        body.body = body.body[start:end] + [ast.Return(ast.Name("sampler_output",
+                                                               ast.Load()))]
+        body.decorator_list, body.returns = [], None
+        for fault in (None, "native", "context", "observer", "capacity", "clean",
+                      "missing_forward", "foreign_forward"):
+            with self.subTest(fault=fault):
+                trace, result = self.worker_trace(), object()
+                failure = RuntimeError("native")
+                parent = SimpleNamespace(frontier_step_id="original",
+                                         total_num_scheduled_tokens=1)
+                parent._frontier_forward_source = (trace, 5, 3, "original")
+                if fault == "missing_forward":
+                    del parent._frontier_forward_source
+                elif fault == "foreign_forward":
+                    parent._frontier_forward_source = (object(), 5, 3, "original")
+                state = SimpleNamespace(
+                    frontier_trace=None if fault == "clean" else trace,
+                    execute_model_state=SimpleNamespace(scheduler_output=parent))
+                worker = SimpleNamespace(frontier_trace=state.frontier_trace,
+                                         model_runner=state)
+                calls = []
+                @contextmanager
+                def context(name):
+                    calls.append("enter")
+                    yield
+                    if fault == "context":
+                        raise failure
+                    calls.append("exit")
+                def sample(*args):
+                    calls.append("sample")
+                    if fault == "native":
+                        raise failure
+                    parent.frontier_step_id = "later_mutation"
+                    return result
+                state._sample = sample
+                namespace = dict(FrontierTrace=module.FrontierTrace,
+                    record_function_or_nullcontext=context, scheduler_output=parent,
+                    logits=None, spec_decode_metadata=None)
+                exec(compile(ast.fix_missing_locations(ast.Module([body], [])),
+                             str(path), "exec"), namespace)
+                @module.FrontierTrace.on_worker_call
+                def sample_tokens(worker):
+                    return namespace["sample_tokens"](worker.model_runner, None)
+                original = trace.record
+                def record(kind, *args, **kwargs):
+                    if kind == "runner_sample_return":
+                        self.assertEqual(calls, ["enter", "sample", "exit"])
+                        if fault == "observer":
+                            raise ValueError("observer")
+                    return original(kind, *args, **kwargs)
+                if fault == "capacity":
+                    trace.capacity = 1
+                with patch.object(trace, "record", side_effect=record), \
+                        patch.object(module.time, "monotonic_ns", **(
+                            {"side_effect": AssertionError("Disabled clock")}
+                            if fault == "clean" else {"return_value": 42})):
+                    if fault in ("native", "context"):
+                        with self.assertRaises(RuntimeError) as raised:
+                            sample_tokens(worker)
+                        self.assertIs(raised.exception, failure)
+                    else:
+                        self.assertIs(sample_tokens(worker), result)
+                rows = list(map(json.loads, trace.records.splitlines()))
+                returned = [r for r in rows if r["kind"] == "runner_sample_return"]
+                self.assertEqual(len(returned), int(fault is None))
+                if fault is None:
+                    self.assertEqual((returned[0]["step_id"], returned[0]["forward_id"],
+                        returned[0]["forward_scope_id"],
+                        returned[0]["sample_return_host_ns"]),
+                        ("original", 5, 3, 42))
+                if fault == "foreign_forward":
+                    self.assertEqual(trace.error, "ValueError")
 
     def test_forward_collection_fault_at_worker_entry_preserves_native_return(self):
         trace = self.worker_trace()
@@ -758,7 +884,12 @@ class TestFrontierTrace(unittest.TestCase):
                           fixture.result)
         rows = list(map(json.loads, trace.records.splitlines()))
         ready = [r for r in rows if r["kind"] == "runner_async_output_ready"]
+        returned = [r for r in rows if r["kind"] == "runner_async_output_return"]
         self.assertEqual(len(ready), 1)
+        self.assertEqual(len(returned), 1)
+        self.assertEqual((returned[0]["step_id"], returned[0]["scope_id"]),
+                         ("created", 1))
+        self.assertGreater(returned[0]["sequence"], ready[0]["sequence"])
         self.assertEqual((ready[0]["step_id"], ready[0]["parent_id"],
                           ready[0]["scope_id"], ready[0]["total_num_scheduled_tokens"]),
                          ("created", "created", 1, 32))
@@ -790,6 +921,8 @@ class TestFrontierTrace(unittest.TestCase):
                 def record(kind, *args, **kwargs):
                     if kind == "runner_async_output_ready":
                         self.assertEqual(fixture.calls[-1], "synchronize_return")
+                    if kind == "runner_async_output_return":
+                        self.assertEqual(fixture.calls[-1], "tolist")
                     return original(kind, *args, **kwargs)
                 with patch.object(trace, "record", side_effect=record):
                     if site is None:
@@ -801,6 +934,8 @@ class TestFrontierTrace(unittest.TestCase):
                 rows = list(map(json.loads, trace.records.splitlines()))
                 self.assertEqual(sum(r["kind"] == "runner_async_output_ready"
                                      for r in rows), int(site != "synchronize"))
+                self.assertEqual(sum(r["kind"] == "runner_async_output_return"
+                                     for r in rows), int(site is None))
                 self.assertEqual(fixture.calls.count("synchronize"), 1)
                 trace.close()
                 footer = json.loads(trace.path.read_text().splitlines()[-1])
@@ -810,7 +945,7 @@ class TestFrontierTrace(unittest.TestCase):
                     self.assertTrue(footer["host_evidence_incomplete"])
 
     def test_async_output_disabled_unknown_parent_and_faults_remain_unqualified(self):
-        for mode in ("disabled", "unknown", "record", "capacity"):
+        for mode in ("disabled", "unknown", "record", "return_record", "capacity"):
             with self.subTest(mode=mode):
                 trace, fixture = self.worker_trace(), self.async_output_fixture()
                 worker = SimpleNamespace(frontier_trace=None if mode == "disabled"
@@ -823,26 +958,36 @@ class TestFrontierTrace(unittest.TestCase):
                 output = execute_model(worker, parent)
                 original = trace.record
                 def record(kind, *args, **kwargs):
-                    if mode == "record" and kind == "runner_async_output_ready":
+                    if ((mode == "record" and kind == "runner_async_output_ready")
+                            or (mode == "return_record"
+                                and kind == "runner_async_output_return")):
                         raise ValueError("observer failure")
                     return original(kind, *args, **kwargs)
                 if mode == "capacity":
                     trace.capacity = len(trace.records)
                 with patch.object(trace, "record", side_effect=record), \
                         patch.object(module.logger, "info",
-                                     side_effect=RuntimeError("logger failure")):
+                                     side_effect=RuntimeError("logger failure")), \
+                        patch.object(module.time, "monotonic_ns", **(
+                            {"side_effect": AssertionError("Disabled clock")}
+                            if mode == "disabled" else {"return_value": 42})):
                     self.assertIs(output.get_output(), fixture.result)
                 trace.close()
                 rows = list(map(json.loads, trace.path.read_text().splitlines()))
                 ready = [r for r in rows if r["kind"] == "runner_async_output_ready"]
-                self.assertEqual(len(ready), int(mode == "unknown"))
+                returned = [r for r in rows
+                            if r["kind"] == "runner_async_output_return"]
+                self.assertEqual(len(ready), int(mode in ("unknown", "return_record")))
+                self.assertEqual(len(returned), int(mode in ("unknown", "record")))
+                if returned:
+                    self.assertEqual(returned[0]["output_return_host_ns"], 42)
                 if mode == "unknown":
                     self.assertIsNone(ready[0]["parent_id"])
                     self.assertIsNone(ready[0]["step_id"])
-                if mode == "record":
+                if mode in ("record", "return_record"):
                     self.assertEqual(rows[-1]["observer_error"], "ValueError")
                 if mode == "capacity":
-                    self.assertEqual(rows[-1]["drop_count"], 1)
+                    self.assertEqual(rows[-1]["drop_count"], 2)
                 if mode != "disabled":
                     self.assertTrue(rows[-1]["host_evidence_incomplete"])
                 self.assertEqual(rows[-1]["pending_async_outputs"],

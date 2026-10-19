@@ -213,6 +213,7 @@ class FrontierTrace:
                     start=start, end=end, stream=stream, fields=fields, ended=False)
                 scheduler_output._frontier_forward_source = (
                     trace, forward_id, context[2], context[3])
+                fields["model_forward_call_host_ns"] = time.monotonic_ns()
                 return trace, forward_id
         except Exception as error:
             trace._forward_error(forward_id, error)
@@ -232,8 +233,11 @@ class FrontierTrace:
             return
         trace, forward_id = source
         try:
+            model_forward_return_host_ns = time.monotonic_ns()
             with trace.record_lock:
                 pair = trace.forward_events[forward_id]
+                pair["fields"]["model_forward_return_host_ns"] = (
+                    model_forward_return_host_ns)
                 pair["end"].record(pair["stream"])
                 pair["fields"]["forward_end_record_host_ns"] = time.monotonic_ns()
                 pair["ended"] = True
@@ -509,6 +513,33 @@ class FrontierTrace:
                       type(error).__name__)
 
     @staticmethod
+    def record_runner_sample_return(runner, scheduler_output):
+        """Observe native sampling return using its retained forward identity."""
+        trace = getattr(runner, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            sample_return_host_ns = time.monotonic_ns()
+            context = _worker_call.get()
+            forward = getattr(scheduler_output, "_frontier_forward_source", None)
+            if context is None or forward is None:
+                return
+            if (context[0] is not trace or context[1] is not scheduler_output
+                    or forward[0] is not trace or forward[3] != context[3]):
+                raise ValueError("Sampling/forward source mismatch")
+            trace.record("runner_sample_return", step_id=context[3],
+                         parent_id=context[3], scope_id=context[2],
+                         forward_id=forward[1], forward_scope_id=forward[2],
+                         total_num_scheduled_tokens=
+                             scheduler_output.total_num_scheduled_tokens,
+                         sample_return_host_ns=sample_return_host_ns,
+                         completion="sample_context_return")
+        except Exception as error:
+            trace.error = type(error).__name__
+            _log_info("Frontier sampling observation failed; trace incomplete: %s",
+                      type(error).__name__)
+
+    @staticmethod
     def bind_async_output(output):
         """Carry creation identity to the native output-copy thread."""
         context = _worker_call.get()
@@ -536,19 +567,22 @@ class FrontierTrace:
                       type(error).__name__)
 
     @staticmethod
-    def record_async_output_ready(output):
-        """Observe existing sync return as a dependent-copy readiness upper bound."""
+    def record_async_output(output, phase):
+        """Distinguish existing copy-sync return from completed host conversion."""
         source = getattr(output, "_frontier_output_source", None)
         if source is None:
             return
         trace, fields = source
         try:
+            host_ns = time.monotonic_ns()
             with trace.record_lock:
-                sequence = trace.record("runner_async_output_ready", **fields,
-                                        completion="ready_event_synchronize_return")
-                if sequence is not None:
+                sequence = trace.record(f"runner_async_output_{phase}", **fields,
+                    **{f"output_{phase}_host_ns": host_ns},
+                    completion=("ready_event_synchronize_return" if phase == "ready"
+                                else "get_output_return"))
+                if phase == "ready" and sequence is not None:
                     trace.pending_async_outputs -= 1
-                if "forward_id" in fields:
+                if phase == "ready" and "forward_id" in fields:
                     trace.collect_forward_events(fields["forward_id"],
                         completion="ready_event_synchronize_return_and_event_query")
         except Exception as error:

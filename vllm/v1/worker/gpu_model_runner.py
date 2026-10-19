@@ -353,7 +353,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         """
         max_gen_len = self.sampled_token_ids_cpu.shape[-1]
         self.async_copy_ready_event.synchronize()
-        FrontierTrace.record_async_output_ready(self)
+        FrontierTrace.record_async_output(self, "ready")
 
         # Release the device tensors once the copy has completed.
         del self._logprobs_tensors
@@ -397,6 +397,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                 f"Mask: {mask.cpu().tolist()}"
             )
 
+        FrontierTrace.record_async_output(self, "return")
         return output
 
 
@@ -4732,6 +4733,7 @@ class GPUModelRunner(
 
         with record_function_or_nullcontext("gpu_model_runner: sample"):
             sampler_output = self._sample(logits, spec_decode_metadata)
+        FrontierTrace.record_runner_sample_return(self, scheduler_output)
 
         self._update_states_after_model_execute(
             sampler_output.sampled_token_ids, scheduler_output
