@@ -2420,6 +2420,9 @@ class Scheduler(SchedulerInterface):
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
         delay_free_blocks |= connector_delay_free_blocks
+        FrontierTrace.record_scheduler_request(
+            self, "request_finished", request, delay_free_blocks=delay_free_blocks,
+        )
         if not delay_free_blocks:
             self._free_blocks(request)
 
@@ -2446,7 +2449,15 @@ class Scheduler(SchedulerInterface):
             # (always the case for a normal finish), so free now.
             request.last_sched_seq <= self.processed_step_seq
         ):
+            FrontierTrace.record_scheduler_request(
+                self, "request_free_begin", request,
+                last_sched_seq=request.last_sched_seq,
+            )
             self.kv_cache_manager.free(request)
+            FrontierTrace.record_scheduler_request(
+                self, "request_free_return", request,
+                last_sched_seq=request.last_sched_seq,
+            )
             return
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
@@ -2850,6 +2861,9 @@ class Scheduler(SchedulerInterface):
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
             assert req_id in self.requests
+            FrontierTrace.record_scheduler_request(
+                self, "remote_send_notified", self.requests[req_id],
+            )
             self._free_blocks(self.requests[req_id])
 
     def _update_requests_with_invalid_blocks(

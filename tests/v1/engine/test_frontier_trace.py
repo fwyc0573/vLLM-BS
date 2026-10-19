@@ -2410,6 +2410,110 @@ class TestFrontierTrace(unittest.TestCase):
                     if fault == "capacity":
                         self.assertGreater(trace.drops, 0)
 
+    def release_scheduler(self, trace, *, delayed=False, native_error=None):
+        import ast
+        from collections import deque
+        from typing import Any
+        names = ("_free_request", "_free_blocks", "_free_request_blocks",
+                 "_drain_deferred_frees", "_update_from_kv_xfer_finished")
+        path = source.parent / "core/sched/scheduler.py"
+        bodies = [n for n in ast.walk(ast.parse(path.read_text()))
+                  if isinstance(n, ast.FunctionDef) and n.name in names]
+        request = SimpleNamespace(request_id="p", last_sched_seq=7,
+            kv_transfer_params={}, num_computed_tokens=8,
+            status=SimpleNamespace(name="FINISHED_LENGTH_CAPPED"),
+            is_finished=lambda: True)
+        blocks = [SimpleNamespace(block_id=i, ref_cnt=1) for i in (2, 3)]
+        pool = SimpleNamespace(num_gpu_blocks=5,
+            free_block_queue=SimpleNamespace(num_free_blocks=2))
+        calls, metadata = [], {"remote_request_id": "p"}
+        def free_blocks(items):
+            items = list(items)
+            calls.append(items)
+            if native_error is not None:
+                raise native_error
+            for block in items:
+                block.ref_cnt -= 1
+                pool.free_block_queue.num_free_blocks += block.ref_cnt == 0
+        def free(actual_request):
+            self.assertIs(actual_request, request)
+            free_blocks(reversed(blocks))
+        pool.free_blocks = free_blocks
+        scheduler = SimpleNamespace(frontier_trace=trace, requests={"p": request},
+            defer_block_free=True, sched_step_seq=7, processed_step_seq=7,
+            deferred_frees=deque(), _inflight_prefills=SimpleNamespace(
+                discard=lambda actual: self.assertIs(actual, request)),
+            _connector_finished=lambda actual: (delayed, metadata),
+            ec_connector=None, encoder_cache_manager=SimpleNamespace(
+                free=lambda actual: self.assertIs(actual, request)),
+            finished_req_ids=set(), finished_req_ids_dict=None,
+            kv_cache_manager=SimpleNamespace(block_pool=pool, free=free,
+                get_blocks=lambda request_id: SimpleNamespace(blocks=[blocks]),
+                pop_blocks_for_free=lambda actual: blocks),
+            connector=SimpleNamespace(engine_id="p-engine",
+                update_connector_output=lambda output: None))
+        namespace = dict(FrontierTrace=module.FrontierTrace, Request=object,
+                         KVConnectorOutput=object, Any=Any, logger=module.logger)
+        exec(compile(ast.Module(bodies, []), str(path), "exec"), namespace)
+        for name in names:
+            setattr(scheduler, name, namespace[name].__get__(scheduler))
+        return scheduler, request, blocks, calls, metadata
+
+    def test_held_and_immediate_release_observe_actual_pool_return(self):
+        faults = (None, "off", "record", "read", "capacity", "native")
+        for delayed, fault in product((False, True), faults):
+            with self.subTest(delayed=delayed, fault=fault):
+                trace = module.FrontierTrace(self.inputs, 0)
+                trace.capacity = 1 if fault == "capacity" else 100000
+                error = RuntimeError("native free") if fault == "native" else None
+                scheduler, request, blocks, calls, metadata = self.release_scheduler(
+                    None if fault == "off" else trace, delayed=delayed,
+                    native_error=error)
+                if fault == "read":
+                    del scheduler.kv_cache_manager.block_pool.num_gpu_blocks
+                recording = (patch.object(trace, "record", side_effect=
+                             RuntimeError("observer")) if fault == "record" else
+                             patch.object(trace, "record", wraps=trace.record))
+                with recording:
+                    def finish():
+                        returned = scheduler._free_request(request)
+                        self.assertIs(returned[0], metadata)
+                        self.assertIsNone(returned[1])
+                        if delayed:
+                            self.assertEqual(calls, [])
+                            self.assertIn("p", scheduler.requests)
+                            scheduler._update_from_kv_xfer_finished(SimpleNamespace(
+                                finished_recving=set(), finished_sending={"p"}))
+                    if error is None:
+                        finish()
+                        self.assertNotIn("p", scheduler.requests)
+                    else:
+                        with self.assertRaises(RuntimeError) as raised:
+                            finish()
+                        self.assertIs(raised.exception, error)
+                        self.assertIs(scheduler.requests["p"], request)
+                self.assertEqual(scheduler.finished_req_ids, {"p"})
+                self.assertEqual(calls, [list(reversed(blocks))])
+                self.assertEqual([b.ref_cnt for b in blocks],
+                                 [1, 1] if error else [0, 0])
+                rows = list(map(json.loads, trace.records.splitlines()))
+                if fault in (None, "native"):
+                    expected = ["request_finished"]
+                    if delayed:
+                        expected.append("remote_send_notified")
+                    expected += ["request_free_begin"]
+                    if error is None:
+                        expected += ["request_free_return"]
+                    self.assertEqual([r["phase"] for r in rows], expected)
+                    self.assertEqual(rows[0]["delay_free_blocks"], delayed)
+                    begin = next(r for r in rows if r["phase"] == "request_free_begin")
+                    self.assertEqual((begin["block_ids"], begin["block_ref_counts"]),
+                                     ([[2, 3]], [[1, 1]]))
+                    self.assertEqual(rows[-1]["free_blocks"], 2 if error else 4)
+                    self.assertTrue(all(r["parent_id"] is None for r in rows))
+                else:
+                    self.assertEqual(rows, [])
+
     def test_engine_shares_its_existing_recorder_with_scheduler(self):
         import ast
         tree = ast.parse((source.parent / "engine/core.py").read_text())
