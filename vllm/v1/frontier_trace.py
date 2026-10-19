@@ -200,7 +200,7 @@ class FrontierTrace:
                 trace.forward_events[forward_id] = dict(
                     start=start, end=end, stream=stream, fields=fields, ended=False)
                 scheduler_output._frontier_forward_source = (
-                    trace, forward_id, context[2])
+                    trace, forward_id, context[2], context[3])
                 return trace, forward_id
         except Exception as error:
             trace._forward_error(forward_id, error)
@@ -509,6 +509,12 @@ class FrontierTrace:
                 if scheduler_output is not None:
                     fields["total_num_scheduled_tokens"] = (
                         scheduler_output.total_num_scheduled_tokens)
+                    forward = getattr(scheduler_output, "_frontier_forward_source", None)
+                    if forward is not None:
+                        if forward[0] is not trace or forward[3] != parent:
+                            raise ValueError("Forward/output source mismatch")
+                        fields.update(forward_id=forward[1],
+                                      forward_scope_id=forward[2])
                 output._frontier_output_source = (trace, fields)
                 trace.pending_async_outputs += 1
         except Exception as error:
@@ -529,6 +535,9 @@ class FrontierTrace:
                                         completion="ready_event_synchronize_return")
                 if sequence is not None:
                     trace.pending_async_outputs -= 1
+                if "forward_id" in fields:
+                    trace.collect_forward_events(fields["forward_id"],
+                        completion="ready_event_synchronize_return_and_event_query")
         except Exception as error:
             trace.error = type(error).__name__
             _log_info("Frontier output observation failed; trace incomplete: %s",
@@ -746,6 +755,7 @@ class FrontierTrace:
             with trace.record_lock:
                 scheduler_output = parent = scope = error = None
                 try:
+                    trace.collect_forward_events()
                     scope = trace.sequence + 1
                     trace.pending_scopes += 1
                     if native.__name__ == "execute_model":
@@ -784,7 +794,7 @@ class FrontierTrace:
                                      native_error=error,
                                      completion="method_return" if error is None
                                      else "method_error")
-                        if sequence is not None:
+                        if sequence is not None and scope is not None:
                             trace.pending_scopes -= 1
                     except Exception as observer_error:
                         trace.error = type(observer_error).__name__

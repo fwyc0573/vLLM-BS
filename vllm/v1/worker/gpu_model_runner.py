@@ -4590,6 +4590,7 @@ class GPUModelRunner(
                 defer_finalize=defer_kv_connector_finalize,
             ) as kv_connector_output,
         ):
+            forward_timing = FrontierTrace.begin_forward(self, scheduler_output)
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -4597,6 +4598,7 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+            FrontierTrace.end_forward(forward_timing)
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:

@@ -422,6 +422,174 @@ class TestFrontierTrace(unittest.TestCase):
                 finally:
                     module._worker_call.reset(token)
 
+    def forward_fixture(self, trace, *, fault=None, native_error=None):
+        import ast
+        from contextlib import contextmanager
+        path = source.parent / "worker/gpu_model_runner.py"
+        runner = next(n for n in ast.parse(path.read_text()).body
+                      if isinstance(n, ast.ClassDef) and n.name == "GPUModelRunner")
+        execute = next(n for n in runner.body if isinstance(n, ast.FunctionDef)
+                       and n.name == "execute_model")
+        forward = next(n for n in ast.walk(execute) if isinstance(n, ast.With)
+                       and any(isinstance(s, ast.Assign)
+                               and isinstance(s.value, ast.Call)
+                               and isinstance(s.value.func, ast.Attribute)
+                               and s.value.func.attr == "_model_forward"
+                               for s in n.body))
+        calls, events = [], []
+        stream = SimpleNamespace(device="cuda:0", cuda_stream=1)
+        class Event:
+            def __init__(event, **kwargs):
+                self.assertEqual(kwargs, {"enable_timing": True})
+                if fault == "allocate":
+                    raise ValueError(fault)
+                event.index, event.ready = len(events), False
+                events.append(event)
+            def record(event, selected):
+                calls.append(("record", event.index, selected.cuda_stream))
+                if fault == ("start" if event.index % 2 == 0 else "end"):
+                    raise ValueError(fault)
+            def query(event):
+                calls.append(("query", event.index))
+                if fault == "query":
+                    raise ValueError(fault)
+                return event.ready
+            def elapsed_time(event, end):
+                self.assertTrue(end.ready, "elapsed_time before completion")
+                self.assertEqual(end.index, event.index + 1)
+                calls.append(("elapsed", event.index, end.index))
+                if fault == "elapsed":
+                    raise ValueError(fault)
+                return 1.25 + event.index
+            def synchronize(event):
+                self.fail("device timer must never synchronize")
+        @contextmanager
+        def context(name):
+            calls.append(("enter", name))
+            yield None
+            calls.append(("exit", name))
+        result = object()
+        def model(**kwargs):
+            calls.append("model")
+            if native_error is not None:
+                raise native_error
+            return result
+        state = SimpleNamespace(frontier_trace=trace, vllm_config=None,
+            _model_forward=model, maybe_get_kv_connector_output=lambda *a, **k:
+            context("connector"))
+        worker = SimpleNamespace(frontier_trace=trace, model_runner=state)
+        names = {n.id: None for n in ast.walk(forward) if isinstance(n, ast.Name)}
+        names.update(FrontierTrace=module.FrontierTrace, model_kwargs={},
+            set_forward_context=lambda *a, **k: context("forward"),
+            record_function_or_nullcontext=lambda name: context(name))
+        function = ast.parse("def execute_model(worker, scheduler_output):\n"
+                             "    self = worker.model_runner\n").body[0]
+        function.body.extend([forward, ast.Return(ast.Name("model_output", ast.Load()))])
+        exec(compile(ast.fix_missing_locations(ast.Module([function], [])),
+                     str(path), "exec"), names)
+        cuda = SimpleNamespace(Event=Event, current_stream=lambda: stream)
+        return SimpleNamespace(calls=calls, events=events, stream=stream,
+            worker=worker, result=result, torch=SimpleNamespace(cuda=cuda),
+            execute=module.FrontierTrace.on_worker_call(names["execute_model"]))
+
+    def test_forward_device_events_bracket_native_forward_and_wait_for_completion(self):
+        trace = self.worker_trace()
+        fixture = self.forward_fixture(trace)
+        parent = SimpleNamespace(frontier_step_id="forward", total_num_scheduled_tokens=32)
+        with patch.dict("sys.modules", torch=fixture.torch):
+            self.assertIs(fixture.execute(fixture.worker, parent), fixture.result)
+        calls = fixture.calls
+        self.assertLess(calls.index(("enter", "connector")),
+                        calls.index(("record", 0, 1)))
+        self.assertLess(calls.index(("record", 0, 1)), calls.index("model"))
+        self.assertLess(calls.index("model"), calls.index(("record", 1, 1)))
+        self.assertLess(calls.index(("record", 1, 1)),
+                        calls.index(("exit", "connector")))
+        trace.collect_forward_events()
+        self.assertFalse(any(call[0] == "elapsed" for call in calls if isinstance(call, tuple)))
+        fixture.events[1].ready = True
+        trace.collect_forward_events()
+        trace.collect_forward_events()
+        rows = list(map(json.loads, trace.records.splitlines()))
+        timed = [r for r in rows if r["kind"] == "runner_forward_device"]
+        self.assertEqual(len(timed), 1)
+        self.assertEqual((timed[0]["step_id"], timed[0]["scope_id"],
+                          timed[0]["forward_device_ms"]), ("forward", 1, 1.25))
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual(footer["device_timing_completed"], 1)
+        self.assertFalse(footer["device_timing_incomplete"])
+
+    def test_forward_pairs_keep_execute_identity_across_streams_and_output_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        trace = self.worker_trace()
+        fixture = self.forward_fixture(trace)
+        outputs = []
+        @module.FrontierTrace.on_worker_call
+        def sample_tokens(worker):
+            worker.model_runner.execute_model_state = None
+            return self.async_output_fixture().create()
+        with patch.dict("sys.modules", torch=fixture.torch):
+            for index in range(2):
+                fixture.stream = SimpleNamespace(device="cuda:0", cuda_stream=index + 1)
+                fixture.torch.cuda.current_stream = lambda: fixture.stream
+                parent = SimpleNamespace(frontier_step_id=f"p{index}",
+                                         total_num_scheduled_tokens=32)
+                fixture.execute(fixture.worker, parent)
+                fixture.worker.model_runner.execute_model_state = SimpleNamespace(
+                    scheduler_output=parent)
+                outputs.append(sample_tokens(fixture.worker))
+                parent.frontier_step_id = "mutated"
+        fixture.events[3].ready = True
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(outputs[1].get_output).result()
+        self.assertFalse(fixture.events[1].ready)
+        fixture.events[1].ready = True
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(outputs[0].get_output).result()
+        rows = list(map(json.loads, trace.records.splitlines()))
+        timings = {r["forward_id"]: r for r in rows if r["kind"] == "runner_forward_device"}
+        ready = [r for r in rows if r["kind"] == "runner_async_output_ready"]
+        self.assertEqual([r["step_id"] for r in ready], ["p1", "p0"])
+        self.assertEqual(len(timings), 2)
+        for row in ready:
+            timed = timings[row["forward_id"]]
+            self.assertEqual(timed["step_id"], row["step_id"])
+            self.assertEqual(timed["scope_id"], row["forward_scope_id"])
+            self.assertNotEqual(timed["scope_id"], row["scope_id"])
+        self.assertEqual(sorted(r["stream_id"] for r in timings.values()), [1, 2])
+
+    def test_forward_collection_fault_at_worker_entry_preserves_native_return(self):
+        trace = self.worker_trace()
+        expected = object()
+        @module.FrontierTrace.on_worker_call
+        def execute_model(worker, scheduler_output):
+            return expected
+        with patch.object(trace, "collect_forward_events", side_effect=MemoryError("snapshot")):
+            self.assertIs(execute_model(SimpleNamespace(frontier_trace=trace),
+                SimpleNamespace(frontier_step_id="p", total_num_scheduled_tokens=1)), expected)
+        self.assertEqual(trace.error, "MemoryError")
+        self.assertEqual(trace.pending_scopes, 0)
+        self.assertIsNone(module._worker_call.get())
+
+    def test_forward_without_output_is_collected_by_next_worker_boundary(self):
+        trace = self.worker_trace()
+        fixture = self.forward_fixture(trace)
+        parent = SimpleNamespace(frontier_step_id="nonreturn", total_num_scheduled_tokens=32)
+        with patch.dict("sys.modules", torch=fixture.torch):
+            fixture.execute(fixture.worker, parent)
+        fixture.events[1].ready = True
+        @module.FrontierTrace.on_worker_call
+        def sample_tokens(worker):
+            return None
+        fixture.worker.model_runner.execute_model_state = SimpleNamespace(scheduler_output=parent)
+        self.assertIsNone(sample_tokens(fixture.worker))
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual(footer["device_timing_completed"], 1)
+        self.assertEqual(footer["pending_device_timings"], 0)
+        self.assertFalse(footer["device_timing_incomplete"])
+
     def async_output_fixture(self, *, sync_error=None, output_error=None):
         import ast
         from contextlib import nullcontext
