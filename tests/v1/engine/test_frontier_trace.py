@@ -4,6 +4,7 @@ import importlib.util
 import json
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -43,6 +44,226 @@ class TestFrontierTrace(unittest.TestCase):
         trace.manifest.update(coverage="worker_host_transport_only",
                               sampling_parent_transport="v1_retained_scheduler_output")
         return trace
+
+    def test_light_init_reports_selected_path_without_writing(self):
+        with patch.dict(module.os.environ,
+                        {"VLLM_FRONTIER_OBSERVER": json.dumps(self.inputs)},
+                        clear=True), self.assertLogs(module.logger, "INFO") as logs:
+            trace = module.FrontierTrace.from_env(3)
+        self.assertIsNotNone(trace)
+        self.assertFalse(trace.path.exists())
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("Frontier observer initialized:", logs.output[0])
+        self.assertIn(f"path={trace.path.absolute()}", logs.output[0])
+        self.assertIn(f"process_instance={trace.identity['process_instance']}",
+                      logs.output[0])
+        self.assertIn("coverage=engine_transport_only engine_request_owner=3",
+                      logs.output[0])
+
+    def test_init_failure_reports_only_a_path_selected_before_the_failure(self):
+        worker = SimpleNamespace(parallel_config=SimpleNamespace(
+            data_parallel_index=1))
+        def unavailable_group():
+            raise RuntimeError("worker group unavailable")
+        groups = SimpleNamespace(get_world_group=unavailable_group)
+        selected = Path(self.inputs["output_dir"]) / "initializing.jsonl"
+        for raw, expected in (("{", "None"),
+                              (json.dumps(self.inputs), str(selected))):
+            with self.subTest(raw=raw), patch.dict(module.os.environ,
+                    {"VLLM_FRONTIER_OBSERVER": raw}, clear=True), \
+                    patch.object(module.uuid, "uuid4",
+                                 return_value=SimpleNamespace(hex="initializing")), \
+                    patch.dict("sys.modules", {"vllm.distributed":
+                        SimpleNamespace(parallel_state=groups)}), \
+                    self.assertLogs(module.logger, "ERROR") as logs:
+                self.assertIsNone(module.FrontierTrace.from_env(None, worker=worker))
+            self.assertIn("initialization failed; trace incomplete", logs.output[0])
+            self.assertIn(f"path={expected}", logs.output[0])
+            self.assertNotIn("Frontier observer initialized:", logs.output[0])
+            self.assertFalse(selected.exists())
+
+    def test_close_reports_persistence_without_run_verification(self):
+        trace = module.FrontierTrace(self.inputs, 0)
+        with self.assertLogs(module.logger, "INFO") as logs:
+            trace.close()
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("Frontier observer close started:", logs.output[0])
+        self.assertIn("native_error=None", logs.output[0])
+        self.assertIn("Frontier observer persisted:", logs.output[1])
+        for message in logs.output:
+            self.assertIn(f"path={trace.path.absolute()}", message)
+            self.assertIn(f"process_instance={trace.identity['process_instance']}",
+                          message)
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual([row["kind"] for row in rows], ["manifest", "footer"])
+        self.assertTrue(rows[-1]["normal_completion"])
+        self.assertFalse(rows[-1]["run_verified"])
+
+    def test_diagnostic_logging_failure_preserves_trace_io_and_native_outcome(self):
+        class FailingFilter(module.logging.Filter):
+            def filter(self, record):
+                if (record.msg.startswith(f"Frontier observer {phase}:")
+                        or not file_exists and record.levelno >= module.logging.ERROR):
+                    raise RuntimeError("diagnostic logging")
+                return True
+        class FailingHandler(module.logging.Handler):
+            def emit(self, record):
+                FailingFilter().filter(record)
+        result = object()
+        for index, (phase, kind, error, file_exists) in enumerate(product(
+                ("initialized", "close started", "persisted"), ("filter", "handler"),
+                (None, RuntimeError("native")), (False, True))):
+            with self.subTest(phase=phase, kind=kind, error=error,
+                              file_exists=file_exists):
+                inputs = dict(self.inputs)
+                with patch.object(module.uuid, "uuid4",
+                                  return_value=SimpleNamespace(hex="logging")):
+                    inputs["output_dir"] = str(Path(self.inputs["output_dir"])
+                                               / str(index) / "reference")
+                    reference = module.FrontierTrace(inputs, 0)
+                    if file_exists:
+                        reference.path.parent.mkdir(parents=True)
+                        reference.path.write_text("existing evidence")
+                    with self.assertLogs(module.logger, "INFO"):
+                        reference.close(error)
+                    expected = reference.path.read_bytes()
+                    inputs["output_dir"] = str(reference.path.parent.parent / "actual")
+                    fault = FailingFilter() if kind == "filter" else FailingHandler()
+                    with self.assertLogs(module.logger, "INFO"), \
+                            patch.dict(module.os.environ,
+                                {"VLLM_FRONTIER_OBSERVER": json.dumps(inputs)},
+                                clear=True):
+                        add = (module.logger.addFilter if kind == "filter"
+                               else module.logger.addHandler)
+                        remove = (module.logger.removeFilter if kind == "filter"
+                                  else module.logger.removeHandler)
+                        add(fault)
+                        try:
+                            trace = module.FrontierTrace.from_env(0)
+                            self.assertIsNotNone(trace)
+                            if file_exists:
+                                trace.path.parent.mkdir(parents=True)
+                                trace.path.write_text("existing evidence")
+                            @module.FrontierTrace.on_shutdown
+                            def shutdown(engine):
+                                if error is not None:
+                                    raise error
+                                return result
+                            engine = SimpleNamespace(frontier_trace=trace)
+                            if error is None:
+                                self.assertIs(shutdown(engine), result)
+                            else:
+                                with self.assertRaises(RuntimeError) as raised:
+                                    shutdown(engine)
+                                self.assertIs(raised.exception, error)
+                        finally:
+                            remove(fault)
+                    self.assertEqual(trace.path.read_bytes(), expected)
+                    self.assertEqual(trace.flush_error, reference.flush_error)
+                    self.assertTrue(trace.closed)
+
+    def test_close_failure_reports_selected_path_and_failed_file_operation(self):
+        original_open = Path.open
+        class FileFault:
+            def __init__(self, stream, operation):
+                self.stream, self.operation = stream, operation
+            def __enter__(self):
+                return self
+            def write(self, content):
+                if self.operation == "write":
+                    self.stream.write(content[:len(content) // 2])
+                    raise OSError("injected partial write")
+                return self.stream.write(content)
+            def __exit__(self, *args):
+                self.stream.close()
+                if self.operation == "file_close":
+                    raise OSError("injected file close")
+        for operation in ("mkdir", "open", "write", "file_close"):
+            with self.subTest(operation=operation):
+                trace = module.FrontierTrace(self.inputs, 0)
+                if operation == "mkdir":
+                    blocked = trace.path.parent / "blocked"
+                    blocked.write_text("not a directory")
+                    trace.path = blocked / trace.path.name
+                elif operation == "open":
+                    trace.path.write_text("existing evidence")
+                def open_stream(path, *args, **kwargs):
+                    stream = original_open(path, *args, **kwargs)
+                    return (FileFault(stream, operation) if operation in
+                            ("write", "file_close") else stream)
+                with patch.object(Path, "open", autospec=True,
+                                  side_effect=open_stream), \
+                        self.assertLogs(module.logger, "INFO") as logs:
+                    trace.close()
+                self.assertTrue(trace.closed)
+                self.assertEqual(trace.flush_error,
+                    "OSError" if operation in ("write", "file_close")
+                    else "FileExistsError")
+                self.assertEqual(len(logs.output), 2)
+                self.assertIn("Frontier observer flush failed; trace incomplete:",
+                              logs.output[-1])
+                self.assertIn(f"path={trace.path.absolute()}", logs.output[-1])
+                self.assertIn(f"operation={operation}", logs.output[-1])
+                self.assertNotIn("Frontier observer persisted:", logs.output[-1])
+                with self.assertNoLogs(module.logger, "INFO"):
+                    trace.close()
+                if operation == "open":
+                    self.assertEqual(trace.path.read_text(), "existing evidence")
+                elif operation == "write":
+                    content = trace.path.read_bytes()
+                    self.assertTrue(content and not content.endswith(b"\n"))
+                    with self.assertRaises(json.JSONDecodeError):
+                        json.loads(content)
+                elif operation == "file_close":
+                    rows = list(map(json.loads, trace.path.read_text().splitlines()))
+                    self.assertEqual([row["kind"] for row in rows],
+                                     ["manifest", "footer"])
+
+    def test_nested_shutdown_preserves_native_result_and_exact_exception(self):
+        result = object()
+        for error, normal in ((None, True), (SystemExit(0), True),
+                              (SystemExit(7), False), (RuntimeError("native"), False)):
+            for flush_fails in (False, True):
+                with self.subTest(error=error, flush_fails=flush_fails):
+                    trace = module.FrontierTrace(self.inputs, 0)
+                    engine = SimpleNamespace(frontier_trace=trace)
+                    calls, closed_during_outer = [], []
+                    if flush_fails:
+                        trace.path.write_text("existing evidence")
+                    @module.FrontierTrace.on_shutdown
+                    def inner(engine):
+                        calls.append("inner")
+                        if error is not None:
+                            raise error
+                        return result
+                    @module.FrontierTrace.on_shutdown
+                    def outer(engine):
+                        calls.append("outer")
+                        try:
+                            return inner(engine)
+                        finally:
+                            closed_during_outer.append(trace.closed)
+                    with self.assertLogs(module.logger, "INFO") as logs:
+                        if error is None:
+                            self.assertIs(outer(engine), result)
+                        else:
+                            with self.assertRaises(type(error)) as raised:
+                                outer(engine)
+                            self.assertIs(raised.exception, error)
+                    self.assertEqual(calls, ["outer", "inner"])
+                    self.assertEqual(closed_during_outer, [False])
+                    self.assertEqual(trace.shutdown_depth, 0)
+                    self.assertTrue(trace.closed)
+                    self.assertEqual(len(logs.output), 2)
+                    self.assertIn("Frontier observer close started:", logs.output[0])
+                    self.assertIn("native_error=" + ("None" if error is None
+                                  else type(error).__name__), logs.output[0])
+                    if flush_fails:
+                        self.assertEqual(trace.flush_error, "FileExistsError")
+                        self.assertEqual(trace.path.read_text(), "existing evidence")
+                    else:
+                        footer = json.loads(trace.path.read_text().splitlines()[-1])
+                        self.assertEqual(footer["normal_completion"], normal)
 
     def test_clean_reads_no_worker_state_and_light_records_only_local_membership(self):
         for raw in (None, json.dumps(dict(mode="clean"))):

@@ -16,6 +16,14 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+def _log_info(message, *args):
+    """Keep optional diagnostics from changing recorder or native outcomes."""
+    try:
+        logger.info(message, *args)
+    except Exception:
+        pass
+
+
 class FrontierTrace:
     """Buffer host records until native shutdown, without controlling execution."""
 
@@ -27,6 +35,7 @@ class FrontierTrace:
     @classmethod
     def from_env(cls, owner, *, worker=None):
         """Read explicit clean/light run inputs from VLLM_FRONTIER_OBSERVER JSON."""
+        trace = None
         try:
             raw = os.environ.get("VLLM_FRONTIER_OBSERVER")
             if raw is None:
@@ -55,10 +64,16 @@ class FrontierTrace:
                             for name, group in observed.items()},
                     sampling_parent_transport=("v2_unsupported" if
                         worker.use_v2_model_runner else "v1_retained_scheduler_output"))
+            _log_info(
+                "Frontier observer initialized: path=%s process_instance=%s "
+                "coverage=%s engine_request_owner=%s",
+                os.path.abspath(trace.path), trace.identity["process_instance"],
+                trace.manifest["coverage"], trace.manifest["engine_request_owner"])
             return trace
         except Exception:
             logger.exception(
-                "Frontier observer initialization failed; trace incomplete"
+                "Frontier observer initialization failed; trace incomplete: path=%s",
+                None if trace is None else os.path.abspath(trace.path)
             )
             return None
 
@@ -193,7 +208,13 @@ class FrontierTrace:
         if self.closed:
             return
         self.closed = True
+        operation = "footer"
         try:
+            _log_info(
+                "Frontier observer close started: path=%s process_instance=%s "
+                "native_error=%s", os.path.abspath(self.path),
+                self.identity["process_instance"],
+                None if native_error is None else type(native_error).__name__)
             normal = native_error is None or (
                 isinstance(native_error, SystemExit) and native_error.code in (None, 0)
             )
@@ -223,14 +244,24 @@ class FrontierTrace:
                                   or self.missing_parents or self.worker_errors
                                   or self.manifest["sampling_parent_transport"] ==
                                   "v2_unsupported"))
+            operation = "mkdir"
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            operation = "open"
             with self.path.open("xb") as stream:
+                operation = "write"
                 stream.write((json.dumps(self.manifest) + "\n").encode())
                 stream.write(self.records)
                 stream.write((json.dumps(footer) + "\n").encode())
+                operation = "file_close"
+            _log_info(
+                "Frontier observer persisted: path=%s process_instance=%s",
+                os.path.abspath(self.path), self.identity["process_instance"])
         except Exception as error:
             self.flush_error = type(error).__name__
-            logger.exception("Frontier observer flush failed; trace incomplete")
+            logger.exception(
+                "Frontier observer flush failed; trace incomplete: path=%s "
+                "process_instance=%s operation=%s", os.path.abspath(self.path),
+                self.identity["process_instance"], operation)
 
     @staticmethod
     def record_runner_batch(runner, scheduler_output, deferred_state_corrections_fn):
