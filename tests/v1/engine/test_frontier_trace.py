@@ -1003,6 +1003,254 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertEqual((footer["drop_count"], footer["pending_scopes"]), (2, 1))
         self.assertTrue(footer["host_evidence_incomplete"])
 
+    def batch_queue_engine(self, outputs, *, capacity=2, trace=True):
+        """Execute the real queue method with CPU futures and scheduler inputs."""
+        import ast
+        from collections import deque
+        from concurrent.futures import Future
+        from contextlib import nullcontext
+        from typing import cast
+        path = source.parent / "engine/core.py"
+        body = next(n for n in ast.walk(ast.parse(path.read_text()))
+                    if isinstance(n, ast.FunctionDef)
+                    and n.name == "step_with_batch_queue")
+        body.returns = None
+        namespace = dict(FrontierTrace=module.FrontierTrace, cast=cast,
+                         Future=Future, ModelRunnerOutput=object)
+        exec(compile(ast.Module([body], []), str(path), "exec"), namespace)
+        recorder = module.FrontierTrace(self.inputs, 0) if trace else None
+        if recorder is not None:
+            recorder.capacity = 100000
+        pending, calls = list(outputs), []
+        results = {id(output): object() for output in outputs}
+        execution, sampling = {}, {}
+        for output in outputs:
+            execution[id(output)], sampling[id(output)] = Future(), Future()
+            execution[id(output)].set_result(None)
+            sampling[id(output)].set_result(results[id(output)])
+        def schedule(throttle):
+            output = pending.pop(0)
+            calls.append(("schedule", output))
+            return output
+        def execute(output, **kwargs):
+            calls.append(("execute", output))
+            return execution[id(output)]
+        def sample(output, **kwargs):
+            calls.append(("sample", output))
+            return sampling[id(output)]
+        def update(output, result):
+            self.assertIs(result, results[id(output)])
+            calls.append(("update", output))
+            return result
+        engine = SimpleNamespace(frontier_trace=recorder,
+            batch_queue=deque(maxlen=capacity), batch_queue_size=capacity,
+            scheduler=SimpleNamespace(has_requests=lambda: bool(pending),
+                schedule=schedule, get_grammar_bitmask=lambda output: output,
+                update_from_output=update),
+            model_executor=SimpleNamespace(execute_model=execute,
+                                           sample_tokens=sample),
+            is_ec_consumer=True, is_pooling_model=False, check_for_draft_tokens=False,
+            _should_throttle_prefills=lambda: False,
+            capture_iteration_details=nullcontext, log_error_detail=nullcontext,
+            _process_aborts_queue=lambda: None,
+            _attach_iteration_details=lambda *args: None)
+        engine.step = namespace["step_with_batch_queue"].__get__(engine)
+        return engine, calls, execution, sampling, results
+
+    def test_batch_queue_capacity_fifo_and_waits_join_actual_scheduled_outputs(self):
+        from itertools import count
+        outputs = [SimpleNamespace(frontier_step_id=None,
+            total_num_scheduled_tokens=32, num_scheduled_tokens={"request": 32},
+            pending_structured_output_tokens=False) for _ in range(3)]
+        engine, calls, _, _, results = self.batch_queue_engine(outputs)
+        with patch.object(module.time, "monotonic_ns", side_effect=count(100, 10)):
+            self.assertEqual(engine.step(), (None, True))
+            for output in outputs:
+                self.assertIs(engine.step()[0], results[id(output)])
+        self.assertEqual([output for kind, output in calls if kind == "update"],
+                         outputs)
+        engine.frontier_trace.close()
+        rows = [json.loads(r) for r in
+                engine.frontier_trace.path.read_text().splitlines()]
+        queue = [r for r in rows if r["kind"] == "engine_batch_queue"]
+        appended = [r for r in queue if r["phase"] == "append"]
+        ids = [output.frontier_step_id for output in outputs]
+        self.assertEqual([r["queued_step_ids"] for r in appended],
+                         [[ids[0]], ids[:2], ids[1:]])
+        self.assertEqual([r["queue_occupancy"] for r in appended], [1, 2, 2])
+        self.assertTrue(all(r["queue_capacity"] == 2 for r in queue))
+        entered = [r for r in queue if r["phase"] == "schedule_begin"]
+        schedules = [r for r in rows if r["kind"] == "schedule"]
+        self.assertEqual([r["queue_schedule_begin_sequence"] for r in schedules],
+                         [r["sequence"] for r in entered])
+        self.assertEqual([r["queue_occupancy"] for r in entered], [0, 1, 1])
+        self.assertEqual(entered[1]["queued_step_ids"][0], appended[0]["step_id"])
+        self.assertEqual((appended[0]["time_ns"], entered[1]["time_ns"]), (130, 140))
+        domain = f"{rows[0]['process_instance']}:monotonic"
+        self.assertTrue(all(r["clock_domain"] == domain for r in queue))
+        for phase in ("wait_begin", "wait_return"):
+            waits = [r for r in queue if r["phase"] == phase]
+            self.assertEqual([r["step_id"] for r in waits], ids)
+            self.assertEqual([r["queued_step_ids"] for r in waits],
+                             [[ids[1]], [ids[2]], []])
+            self.assertTrue(all(r["wait_for"] == "output" for r in waits))
+        for kind in ("submit", "consume", "scheduler_update_begin",
+                     "scheduler_update_end"):
+            self.assertEqual([r["step_id"] for r in rows if r["kind"] == kind], ids)
+        self.assertTrue(rows[-1]["engine_trace_complete"])
+        self.assertFalse(rows[-1]["run_verified"])
+
+    def test_batch_queue_wait_failure_preserves_original_exception_and_fallback(self):
+        from concurrent.futures import Future
+        for failure_at in ("output", "execute", "neither"):
+            with self.subTest(failure_at=failure_at):
+                output = SimpleNamespace(frontier_step_id=None,
+                    total_num_scheduled_tokens=32, num_scheduled_tokens={"r": 32},
+                    pending_structured_output_tokens=False)
+                engine, _, execution, sampling, _ = self.batch_queue_engine([output])
+                failure = RuntimeError("native future")
+                sample, execute = Future(), Future()
+                if failure_at == "output":
+                    sample.set_exception(failure)
+                else:
+                    sample.set_result(None)
+                if failure_at == "execute":
+                    execute.set_exception(failure)
+                else:
+                    execute.set_result(None)
+                sampling[id(output)], execution[id(output)] = sample, execute
+                with patch.object(execute, "result", wraps=execute.result) as waited:
+                    self.assertEqual(engine.step(), (None, True))
+                    with self.assertRaises(RuntimeError) as raised:
+                        engine.step()
+                if failure_at == "neither":
+                    self.assertEqual(str(raised.exception), "unexpected error")
+                else:
+                    self.assertIs(raised.exception, failure)
+                self.assertEqual(waited.call_count, int(failure_at != "output"))
+                engine.frontier_trace.close(type(raised.exception).__name__)
+                rows = [json.loads(r) for r in
+                        engine.frontier_trace.path.read_text().splitlines()]
+                phases = [(r["phase"], r["wait_for"]) for r in rows
+                    if r["kind"] == "engine_batch_queue" and "wait_for" in r]
+                expected = [("wait_begin", "output")]
+                if failure_at != "output":
+                    expected += [("wait_return", "output"),
+                                 ("wait_begin", "execute_model_failure")]
+                if failure_at == "neither":
+                    expected += [("wait_return", "execute_model_failure")]
+                self.assertEqual(phases, expected)
+                self.assertFalse(any(r["kind"] == "consume" for r in rows))
+                self.assertFalse(rows[-1]["engine_trace_complete"])
+
+    def test_batch_queue_deferred_append_uses_new_output_after_prior_update(self):
+        outputs = [SimpleNamespace(frontier_step_id=None,
+            total_num_scheduled_tokens=32, num_scheduled_tokens={"r": 32},
+            pending_structured_output_tokens=pending) for pending in (False, True)]
+        engine, calls, _, _, results = self.batch_queue_engine(outputs)
+        self.assertEqual(engine.step(), (None, True))
+        self.assertIs(engine.step()[0], results[id(outputs[0])])
+        self.assertEqual([(kind, output) for kind, output in calls
+                          if kind in ("update", "sample")],
+                         [("sample", outputs[0]), ("update", outputs[0]),
+                          ("sample", outputs[1])])
+        self.assertIs(engine.step()[0], results[id(outputs[1])])
+        engine.frontier_trace.close()
+        rows = [json.loads(r) for r in
+                engine.frontier_trace.path.read_text().splitlines()]
+        deferred = next(r for r in rows if r.get("phase") == "append_deferred")
+        self.assertEqual(deferred["step_id"], outputs[1].frontier_step_id)
+        self.assertEqual(deferred["queued_step_ids"], [outputs[1].frontier_step_id])
+        self.assertEqual(deferred["queue_occupancy"], 1)
+        prior_update = next(r for r in rows if r["kind"] == "scheduler_update_end")
+        self.assertEqual(prior_update["step_id"], outputs[0].frontier_step_id)
+        self.assertLess(prior_update["sequence"], deferred["sequence"])
+
+    def test_batch_queue_native_capacity_and_disabled_observer_preserve_execution(self):
+        from concurrent.futures import Future
+        for observed in (False, True):
+            for pooling, tokens in ((False, 0), (True, 32), (False, 32)):
+                with self.subTest(observed=observed, pooling=pooling, tokens=tokens):
+                    output = SimpleNamespace(frontier_step_id=None,
+                        total_num_scheduled_tokens=tokens,
+                        num_scheduled_tokens={"r": tokens},
+                        pending_structured_output_tokens=False)
+                    engine, calls, execution, _, results = self.batch_queue_engine(
+                        [output], capacity=3, trace=observed)
+                    engine.is_pooling_model = pooling
+                    if pooling or not tokens:
+                        future = Future()
+                        future.set_result(results[id(output)])
+                        execution[id(output)] = future
+                    with (patch.object(module.FrontierTrace, "record_batch_queue",
+                          wraps=module.FrontierTrace.record_batch_queue) as record,
+                          patch.object(module.time, "monotonic_ns",
+                              **({"return_value": 11} if observed else
+                                 {"side_effect": AssertionError("Disabled clock")}))):
+                        first = engine.step()
+                        actual = first[0] if first[0] is not None else engine.step()[0]
+                    self.assertIs(actual, results[id(output)])
+                    self.assertEqual(record.called, observed)
+                    self.assertEqual([kind for kind, _ in calls].count("sample"),
+                                     int(not pooling and bool(tokens)))
+                    self.assertEqual(engine.step(), (None, False))
+                    if observed:
+                        engine.frontier_trace.close()
+                        rows = [json.loads(r) for r in
+                                engine.frontier_trace.path.read_text().splitlines()]
+                        queue = [r for r in rows if r["kind"] == "engine_batch_queue"]
+                        self.assertTrue(queue)
+                        self.assertTrue(all(r["queue_capacity"] == 3 for r in queue))
+                        self.assertTrue(rows[-1]["engine_trace_complete"])
+
+    def test_batch_queue_record_faults_and_drops_preserve_native_results(self):
+        from concurrent.futures import Future
+        for fault in ("record", "logging", "serialization", "drop"):
+            for native_error in (False, True):
+                with self.subTest(fault=fault, native_error=native_error):
+                    output = SimpleNamespace(frontier_step_id=None,
+                        total_num_scheduled_tokens=32, num_scheduled_tokens={"r": 32},
+                        pending_structured_output_tokens=False)
+                    engine, _, _, sampling, results = self.batch_queue_engine([output])
+                    trace, failure = engine.frontier_trace, RuntimeError("native")
+                    if native_error:
+                        future = Future()
+                        future.set_exception(failure)
+                        sampling[id(output)] = future
+                    if fault == "drop":
+                        trace.capacity = 1
+                    original = trace.record
+                    def record(kind, *args, **kwargs):
+                        if (kind == "engine_batch_queue"
+                                and fault in ("record", "logging")):
+                            raise ValueError("Observer record")
+                        return original(kind, *args, **kwargs)
+                    encode = module.json.dumps
+                    def dumps(row, *args, **kwargs):
+                        if (row.get("kind") == "engine_batch_queue"
+                                and fault == "serialization"):
+                            raise ValueError("Queue serialization")
+                        return encode(row, *args, **kwargs)
+                    with (patch.object(trace, "record", side_effect=record),
+                          patch.object(module.json, "dumps", side_effect=dumps),
+                          patch.object(module.logger, "exception",
+                              side_effect=RuntimeError("Error logging")),
+                          patch.object(module.logger, "info",
+                              side_effect=(RuntimeError("Diagnostic logging")
+                                           if fault == "logging" else None))):
+                        self.assertEqual(engine.step(), (None, True))
+                        if native_error:
+                            with self.assertRaises(RuntimeError) as raised:
+                                engine.step()
+                            self.assertIs(raised.exception, failure)
+                        else:
+                            self.assertIs(engine.step()[0], results[id(output)])
+                    trace.close("RuntimeError" if native_error else None)
+                    footer = json.loads(trace.path.read_text().splitlines()[-1])
+                    self.assertTrue(footer["drop_count"] or footer["observer_error"])
+                    self.assertFalse(footer["engine_trace_complete"])
+                    self.assertFalse(footer["run_verified"])
+
     def test_engine_update_boundaries_follow_consumed_output_and_native_return(self):
         import ast
         from contextlib import nullcontext
@@ -1044,9 +1292,12 @@ class TestFrontierTrace(unittest.TestCase):
                         _process_aborts_queue=lambda: None,
                         _attach_iteration_details=lambda *args: None)
                     namespace = dict(future=future, model_executed=False,
+                        FrontierTrace=module.FrontierTrace,
                         scheduler_output=consumed if name == "step" else object(),
                         batch_queue=[(future, consumed, future)],
                         deferred_scheduler_output=None)
+                    engine.batch_queue = namespace["batch_queue"]
+                    engine.batch_queue_size = 2
                     exec(compile(ast.Module([body], []), str(path), "exec"), namespace)
                     serialization = (patch("json.dumps", side_effect=ValueError)
                                      if fault == "observer" else nullcontext())

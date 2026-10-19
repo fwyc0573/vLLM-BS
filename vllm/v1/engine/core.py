@@ -663,9 +663,16 @@ class EngineCore:
         model_executed = False
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
+            if self.frontier_trace is not None:
+                queue_schedule_begin_sequence = FrontierTrace.record_batch_queue(
+                    self, "schedule_begin"
+                )
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             if self.frontier_trace is not None:
-                self.frontier_trace.record("schedule", scheduler_output)
+                self.frontier_trace.record(
+                    "schedule", scheduler_output,
+                    queue_schedule_begin_sequence=queue_schedule_begin_sequence,
+                )
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -696,6 +703,8 @@ class EngineCore:
             if not deferred_scheduler_output:
                 # Add this step's future to the queue.
                 batch_queue.appendleft((future, scheduler_output, exec_future))
+                if self.frontier_trace is not None:
+                    FrontierTrace.record_batch_queue(self, "append", scheduler_output)
                 if len(batch_queue) < self.batch_queue_size and (
                     model_executed or self.scheduler.has_requests()
                 ):
@@ -715,11 +724,30 @@ class EngineCore:
             self.capture_iteration_details(scheduler_output) as iteration_details,
             self.log_error_detail(scheduler_output),
         ):
+            if self.frontier_trace is not None:
+                FrontierTrace.record_batch_queue(
+                    self, "wait_begin", scheduler_output, wait_for="output"
+                )
             model_output = future.result()
+            if self.frontier_trace is not None:
+                FrontierTrace.record_batch_queue(
+                    self, "wait_return", scheduler_output, wait_for="output",
+                    result_is_none=model_output is None,
+                )
             if model_output is None:
                 # None from sample_tokens() implies that the original execute_model()
                 # call failed - raise that exception.
+                if self.frontier_trace is not None:
+                    FrontierTrace.record_batch_queue(
+                        self, "wait_begin", scheduler_output,
+                        wait_for="execute_model_failure",
+                    )
                 exec_model_fut.result()
+                if self.frontier_trace is not None:
+                    FrontierTrace.record_batch_queue(
+                        self, "wait_return", scheduler_output,
+                        wait_for="execute_model_failure",
+                    )
                 raise RuntimeError("unexpected error")
         if self.frontier_trace is not None:
             self.frontier_trace.record("consume", scheduler_output)
@@ -758,6 +786,10 @@ class EngineCore:
             )
             future = self.model_executor.sample_tokens(grammar_output, non_block=True)
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
+            if self.frontier_trace is not None:
+                FrontierTrace.record_batch_queue(
+                    self, "append_deferred", deferred_scheduler_output
+                )
 
         return engine_core_outputs, model_executed
 

@@ -156,6 +156,32 @@ class FrontierTrace:
             logger.exception("Frontier observer record failed; trace incomplete")
 
     @staticmethod
+    def record_batch_queue(core, phase, scheduler_output=None, **fields):
+        """Observe the native deque, oldest first, without polling its futures.
+
+        A returned sequence identifies a retained observation. Wait boundaries
+        describe the existing host Future.result call, not device completion.
+        """
+        trace = core.frontier_trace
+        if trace is None:
+            return None
+        try:
+            queue = core.batch_queue
+            queued_step_ids = [getattr(item[1], "frontier_step_id", None)
+                               for item in reversed(queue)]
+            count = trace.count
+            trace.record("engine_batch_queue", scheduler_output, phase=phase,
+                         queue_capacity=core.batch_queue_size,
+                         queue_occupancy=len(queue), queued_step_ids=queued_step_ids,
+                         **fields)
+            return trace.sequence if trace.count > count else None
+        except Exception as error:
+            trace.error = type(error).__name__
+            _log_info("Frontier batch queue observation failed; trace incomplete: %s",
+                      type(error).__name__)
+            return None
+
+    @staticmethod
     def startup_snapshot(snapshot):
         return {key: getattr(snapshot, key) for key in (
             "torch_peak", "torch_allocated", "free_memory", "total_memory",
