@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Process-local host observations without device or completion inspection."""
+"""Process-local host observations without controlling native execution."""
 
 import json
 import logging
@@ -13,6 +13,7 @@ import weakref
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
+from threading import RLock
 
 logger = logging.getLogger(__name__)
 _worker_call = ContextVar("frontier_worker_call", default=None)
@@ -110,50 +111,57 @@ class FrontierTrace:
         self.records = bytearray()
         self.sequence = self.steps = self.drops = self.pending = self.count = 0
         self.pending_scopes = self.missing_parents = self.worker_errors = 0
+        self.pending_async_outputs = 0
         self.worker_error = None
         self.error = self.flush_error = None
         self.closed = False
+        self.record_lock = RLock()
         self.shutdown_depth = 0
         self.nixl_sources = {}
         self.nixl_transfers = {}
         self.nixl_prepare_unobserved = False
 
     def record(self, kind: str, scheduler_output=None, **fields):
-        """Encode engine identities and worker scopes through the same byte cap."""
-        try:
-            self.sequence += 1
-            if kind == "schedule":
-                self.steps += 1
-                scheduler_output.frontier_step_id = (
-                    f"{self.identity['run_id']}:{self.identity['process_instance']}:"
-                    f"{self.steps}"
-                )
-                self.pending += 1
-            elif kind == "consume":
-                self.pending -= 1
-            record = {**self.identity, "kind": kind, "sequence": self.sequence,
-                      "time_ns": time.monotonic_ns(), **fields}
-            if scheduler_output is not None:
-                record.update(step_id=scheduler_output.frontier_step_id,
-                              total_num_scheduled_tokens=
-                                  scheduler_output.total_num_scheduled_tokens)
-            if kind == "schedule":
-                record["num_scheduled_tokens"] = scheduler_output.num_scheduled_tokens
-            encoded = (json.dumps(record) + "\n").encode()
-            startup = kind == "startup_memory"
-            if (len(self.records) + len(encoded) > self.capacity or
-                    (startup and self.startup_bytes + len(encoded) >
-                     self.startup_memory["bytes"])):
-                self.drops += 1
-                if self.drops == 1:
-                    logger.warning("Frontier observer buffer full; trace incomplete")
-            else:
-                self.records.extend(encoded)
-                self.startup_bytes += len(encoded) if startup else 0
-                self.count += 1
-        except Exception as error:
-            self.error = type(error).__name__
-            logger.exception("Frontier observer record failed; trace incomplete")
+        """Encode under one byte cap and return this record's retained sequence."""
+        with self.record_lock:
+            try:
+                self.sequence += 1
+                if kind == "schedule":
+                    self.steps += 1
+                    scheduler_output.frontier_step_id = (
+                        f"{self.identity['run_id']}:"
+                        f"{self.identity['process_instance']}:"
+                        f"{self.steps}"
+                    )
+                    self.pending += 1
+                elif kind == "consume":
+                    self.pending -= 1
+                record = {**self.identity, "kind": kind, "sequence": self.sequence,
+                          "time_ns": time.monotonic_ns(), **fields}
+                if scheduler_output is not None:
+                    record.update(step_id=scheduler_output.frontier_step_id,
+                                  total_num_scheduled_tokens=
+                                      scheduler_output.total_num_scheduled_tokens)
+                if kind == "schedule":
+                    record["num_scheduled_tokens"] = (
+                        scheduler_output.num_scheduled_tokens)
+                encoded = (json.dumps(record) + "\n").encode()
+                startup = kind == "startup_memory"
+                if (len(self.records) + len(encoded) > self.capacity or
+                        (startup and self.startup_bytes + len(encoded) >
+                         self.startup_memory["bytes"])):
+                    self.drops += 1
+                    if self.drops == 1:
+                        logger.warning(
+                            "Frontier observer buffer full; trace incomplete")
+                else:
+                    self.records.extend(encoded)
+                    self.startup_bytes += len(encoded) if startup else 0
+                    self.count += 1
+                    return record["sequence"]
+            except Exception as error:
+                self.error = type(error).__name__
+                logger.exception("Frontier observer record failed; trace incomplete")
 
     @staticmethod
     def record_batch_queue(core, phase, scheduler_output=None, **fields):
@@ -169,12 +177,10 @@ class FrontierTrace:
             queue = core.batch_queue
             queued_step_ids = [getattr(item[1], "frontier_step_id", None)
                                for item in reversed(queue)]
-            count = trace.count
-            trace.record("engine_batch_queue", scheduler_output, phase=phase,
+            return trace.record("engine_batch_queue", scheduler_output, phase=phase,
                          queue_capacity=core.batch_queue_size,
                          queue_occupancy=len(queue), queued_step_ids=queued_step_ids,
                          **fields)
-            return trace.sequence if trace.count > count else None
         except Exception as error:
             trace.error = type(error).__name__
             _log_info("Frontier batch queue observation failed; trace incomplete: %s",
@@ -233,63 +239,68 @@ class FrontierTrace:
 
     def close(self, native_error=None):
         """Persist once; a missing/failed footer never establishes completeness."""
-        if self.closed:
-            return
-        self.closed = True
-        operation = "footer"
-        try:
-            _log_info(
-                "Frontier observer close started: path=%s process_instance=%s "
-                "native_error=%s", os.path.abspath(self.path),
-                self.identity["process_instance"],
-                None if native_error is None else type(native_error).__name__)
-            normal = native_error is None or (
-                isinstance(native_error, SystemExit) and native_error.code in (None, 0)
-            )
-            footer = {**self.identity, "kind": "footer",
-                      "final_sequence": self.sequence, "step_count": self.steps,
-                      "record_count": self.count, "drop_count": self.drops,
-                      "pending_steps": self.pending, "observer_error": self.error,
-                      "flush_error": None, "normal_completion": normal,
-                      "native_error": None if normal else type(native_error).__name__,
-                      "engine_trace_complete":
-                          normal and not (self.drops or self.pending or self.error),
-                      "run_verified": False}
-            if self.manifest["coverage"] == "worker_host_transport_only":
-                footer.pop("engine_trace_complete")
-                footer.update(
-                    nixl_pending_valid_count=sum(value is not None for value in
-                                                 self.nixl_transfers.values()),
-                    nixl_pending_unresolved_count=sum(value is None for value in
-                                                      self.nixl_transfers.values()),
-                    nixl_prepare_unobserved=self.nixl_prepare_unobserved,
-                    pending_scopes=self.pending_scopes,
-                              missing_parent_count=self.missing_parents,
-                              native_call_error_count=self.worker_errors,
-                              native_call_error=self.worker_error,
-                              host_evidence_incomplete=not normal or bool(
-                                  self.drops or self.error or self.pending_scopes
-                                  or self.missing_parents or self.worker_errors
-                                  or self.manifest["sampling_parent_transport"] ==
-                                  "v2_unsupported"))
-            operation = "mkdir"
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            operation = "open"
-            with self.path.open("xb") as stream:
-                operation = "write"
-                stream.write((json.dumps(self.manifest) + "\n").encode())
-                stream.write(self.records)
-                stream.write((json.dumps(footer) + "\n").encode())
-                operation = "file_close"
-            _log_info(
-                "Frontier observer persisted: path=%s process_instance=%s",
-                os.path.abspath(self.path), self.identity["process_instance"])
-        except Exception as error:
-            self.flush_error = type(error).__name__
-            logger.exception(
-                "Frontier observer flush failed; trace incomplete: path=%s "
-                "process_instance=%s operation=%s", os.path.abspath(self.path),
-                self.identity["process_instance"], operation)
+        with self.record_lock:
+            if self.closed:
+                return
+            self.closed = True
+            operation = "footer"
+            try:
+                _log_info(
+                    "Frontier observer close started: path=%s process_instance=%s "
+                    "native_error=%s", os.path.abspath(self.path),
+                    self.identity["process_instance"],
+                    None if native_error is None else type(native_error).__name__)
+                normal = native_error is None or (
+                    isinstance(native_error, SystemExit)
+                    and native_error.code in (None, 0)
+                )
+                footer = {**self.identity, "kind": "footer",
+                          "final_sequence": self.sequence, "step_count": self.steps,
+                          "record_count": self.count, "drop_count": self.drops,
+                          "pending_steps": self.pending, "observer_error": self.error,
+                          "flush_error": None, "normal_completion": normal,
+                          "native_error": None if normal else
+                              type(native_error).__name__,
+                          "engine_trace_complete":
+                              normal and not (self.drops or self.pending or self.error),
+                          "run_verified": False}
+                if self.manifest["coverage"] == "worker_host_transport_only":
+                    footer.pop("engine_trace_complete")
+                    footer.update(
+                        nixl_pending_valid_count=sum(value is not None for value in
+                                                     self.nixl_transfers.values()),
+                        nixl_pending_unresolved_count=sum(value is None for value in
+                                                          self.nixl_transfers.values()),
+                        nixl_prepare_unobserved=self.nixl_prepare_unobserved,
+                        pending_scopes=self.pending_scopes,
+                        pending_async_outputs=self.pending_async_outputs,
+                                  missing_parent_count=self.missing_parents,
+                                  native_call_error_count=self.worker_errors,
+                                  native_call_error=self.worker_error,
+                                  host_evidence_incomplete=not normal or bool(
+                                      self.drops or self.error or self.pending_scopes
+                                      or self.pending_async_outputs
+                                      or self.missing_parents or self.worker_errors
+                                      or self.manifest["sampling_parent_transport"] ==
+                                      "v2_unsupported"))
+                operation = "mkdir"
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                operation = "open"
+                with self.path.open("xb") as stream:
+                    operation = "write"
+                    stream.write((json.dumps(self.manifest) + "\n").encode())
+                    stream.write(self.records)
+                    stream.write((json.dumps(footer) + "\n").encode())
+                    operation = "file_close"
+                _log_info(
+                    "Frontier observer persisted: path=%s process_instance=%s",
+                    os.path.abspath(self.path), self.identity["process_instance"])
+            except Exception as error:
+                self.flush_error = type(error).__name__
+                logger.exception(
+                    "Frontier observer flush failed; trace incomplete: path=%s "
+                    "process_instance=%s operation=%s", os.path.abspath(self.path),
+                    self.identity["process_instance"], operation)
 
     @staticmethod
     def record_runner_batch(runner, scheduler_output, deferred_state_corrections_fn):
@@ -389,6 +400,44 @@ class FrontierTrace:
                       type(error).__name__)
 
     @staticmethod
+    def bind_async_output(output):
+        """Carry creation identity to the native output-copy thread."""
+        context = _worker_call.get()
+        if context is None:
+            return
+        trace, scheduler_output, scope, parent = context
+        try:
+            with trace.record_lock:
+                fields = dict(step_id=parent, parent_id=parent, scope_id=scope)
+                if scheduler_output is not None:
+                    fields["total_num_scheduled_tokens"] = (
+                        scheduler_output.total_num_scheduled_tokens)
+                output._frontier_output_source = (trace, fields)
+                trace.pending_async_outputs += 1
+        except Exception as error:
+            trace.error = type(error).__name__
+            _log_info("Frontier output association failed; trace incomplete: %s",
+                      type(error).__name__)
+
+    @staticmethod
+    def record_async_output_ready(output):
+        """Observe existing sync return as a dependent-copy readiness upper bound."""
+        source = getattr(output, "_frontier_output_source", None)
+        if source is None:
+            return
+        trace, fields = source
+        try:
+            with trace.record_lock:
+                sequence = trace.record("runner_async_output_ready", **fields,
+                                        completion="ready_event_synchronize_return")
+                if sequence is not None:
+                    trace.pending_async_outputs -= 1
+        except Exception as error:
+            trace.error = type(error).__name__
+            _log_info("Frontier output observation failed; trace incomplete: %s",
+                      type(error).__name__)
+
+    @staticmethod
     def record_runner_skip(runner, scheduler_output, reason):
         """Record native early exits without inventing dispatch or padding."""
         trace = getattr(runner, "frontier_trace", None)
@@ -439,11 +488,10 @@ class FrontierTrace:
                 return
             self.nixl_sources[id(obj)] = (reference, None, sequence_field, None)
             raise ValueError("Conflicting native object source")
-        count = self.count
-        self.record(kind, **fields)
-        if self.count > count:
+        sequence = self.record(kind, **fields)
+        if sequence is not None:
             self.nixl_sources[id(obj)] = (reference, fields, sequence_field,
-                                         self.sequence)
+                                         sequence)
 
     @staticmethod
     def bind_nixl_source(connector, scheduler_output):
@@ -486,66 +534,70 @@ class FrontierTrace:
 
     def _record_nixl_transfer(self, kind, phase, worker, request_id, handle,
                                source=None, **fields):
-        key = (worker.engine_id, handle)
-        preparing = (phase == "prepare_return" and handle is not None
-                     and fields["native_error"] is None)
-        unobserved = self.nixl_prepare_unobserved
-        self.nixl_prepare_unobserved |= preparing
-        present = key in self.nixl_transfers
-        entry = self.nixl_transfers.get(key)
-        if present:
-            self.nixl_transfers[key] = None
-        if kind == "nixl_read":
-            source = self._nixl_source(source)
-            consistent = all(source.get(name) is not None for name in (
-                "source_step_id", "receive_sequence", "read_sequence")) and all(
-                    source.get(name) == value for name, value in dict(
-                        local_engine_id=worker.engine_id, request_id=request_id,
-                        remote_request_id=fields["remote_request_id"],
-                        remote_engine_id=fields["remote_engine_id"]).items())
-            if not consistent or (entry is not None and any(
-                    entry[name] != value for name, value in source.items())):
-                entry = None
-            if phase == "prepare_return":
-                if present:
+        with self.record_lock:
+            key = (worker.engine_id, handle)
+            preparing = (phase == "prepare_return" and handle is not None
+                         and fields["native_error"] is None)
+            unobserved = self.nixl_prepare_unobserved
+            self.nixl_prepare_unobserved |= preparing
+            present = key in self.nixl_transfers
+            entry = self.nixl_transfers.get(key)
+            if present:
+                self.nixl_transfers[key] = None
+            if kind == "nixl_read":
+                source = self._nixl_source(source)
+                consistent = all(source.get(name) is not None for name in (
+                    "source_step_id", "receive_sequence", "read_sequence")) and all(
+                        source.get(name) == value for name, value in dict(
+                            local_engine_id=worker.engine_id, request_id=request_id,
+                            remote_request_id=fields["remote_request_id"],
+                            remote_engine_id=fields["remote_engine_id"]).items())
+                if not consistent or (entry is not None and any(
+                        entry[name] != value for name, value in source.items())):
+                    entry = None
+                if phase == "prepare_return":
+                    if present:
+                        self.error = "ValueError"
+                        entry = None
+                    elif consistent and preparing and not unobserved:
+                        entry = dict(source, prepare_sequence=self.sequence + 1,
+                            handle_incarnation=f"{self.identity['run_id']}:"
+                                f"{self.identity['process_instance']}:"
+                                f"{self.sequence + 1}")
+                source = source if consistent else {}
+                fields.update(
+                    local_block_counts=[len(group) for group in
+                                        fields.pop("local_blocks")],
+                    remote_block_counts=[len(group) for group in
+                                         fields.pop("remote_blocks")],
+                    descriptor_shapes=[list(fields.pop("local_descs").shape),
+                                       list(fields.pop("remote_descs").shape)])
+            else:
+                if entry is not None and entry["request_id"] != request_id:
                     self.error = "ValueError"
                     entry = None
-                elif consistent and preparing and not unobserved:
-                    entry = dict(source, prepare_sequence=self.sequence + 1,
-                        handle_incarnation=f"{self.identity['run_id']}:"
-                            f"{self.identity['process_instance']}:{self.sequence + 1}")
-            source = source if consistent else {}
-            fields.update(
-                local_block_counts=[len(group) for group in fields.pop("local_blocks")],
-                remote_block_counts=[len(group) for group in
-                                     fields.pop("remote_blocks")],
-                descriptor_shapes=[list(fields.pop("local_descs").shape),
-                                   list(fields.pop("remote_descs").shape)])
-        else:
-            if entry is not None and entry["request_id"] != request_id:
-                self.error = "ValueError"
-                entry = None
-            source = entry or {}
-        fields.update(source, local_engine_id=worker.engine_id, request_id=request_id,
-                      source_step_id=source.get("source_step_id"),
-                      receive_sequence=source.get("receive_sequence"),
-                      read_sequence=source.get("read_sequence"),
-                      source_status=("observed" if source.get("source_step_id")
-                                     is not None else "unknown"),
-                      prepare_sequence=entry["prepare_sequence"] if entry else None,
-                      handle_incarnation=entry["handle_incarnation"] if entry
-                      else "unknown")
-        count = self.count
-        self.record(kind, parent_id=None, phase=phase, native_handle=handle, **fields)
-        if preparing and self.count > count:
-            self.nixl_prepare_unobserved = unobserved
-            self.nixl_transfers[key] = None
-        if entry is not None and self.count > count:
-            if phase == "release_return":
-                if fields["native_error"] is None:
-                    self.nixl_transfers.pop(key)
-            elif phase != "failure_cleanup_begin":
-                self.nixl_transfers[key] = entry
+                source = entry or {}
+            fields.update(source, local_engine_id=worker.engine_id,
+                          request_id=request_id,
+                          source_step_id=source.get("source_step_id"),
+                          receive_sequence=source.get("receive_sequence"),
+                          read_sequence=source.get("read_sequence"),
+                          source_status=("observed" if source.get("source_step_id")
+                                         is not None else "unknown"),
+                          prepare_sequence=entry["prepare_sequence"] if entry else None,
+                          handle_incarnation=entry["handle_incarnation"] if entry
+                          else "unknown")
+            sequence = self.record(kind, parent_id=None, phase=phase,
+                                   native_handle=handle, **fields)
+            if preparing and sequence is not None:
+                self.nixl_prepare_unobserved = unobserved
+                self.nixl_transfers[key] = None
+            if entry is not None and sequence is not None:
+                if phase == "release_return":
+                    if fields["native_error"] is None:
+                        self.nixl_transfers.pop(key)
+                elif phase != "failure_cleanup_begin":
+                    self.nixl_transfers[key] = entry
 
     @staticmethod
     def record_nixl_read(worker, phase, request_id, remote_request_id,
@@ -594,28 +646,30 @@ class FrontierTrace:
             trace = getattr(worker, "frontier_trace", None)
             if trace is None:
                 return native(worker, *args, **kwargs)
-            scheduler_output = parent = scope = error = None
-            try:
-                scope = trace.sequence + 1
-                trace.pending_scopes += 1
-                if native.__name__ == "execute_model":
-                    scheduler_output = (
-                        args[0] if args else kwargs.get("scheduler_output")
+            with trace.record_lock:
+                scheduler_output = parent = scope = error = None
+                try:
+                    scope = trace.sequence + 1
+                    trace.pending_scopes += 1
+                    if native.__name__ == "execute_model":
+                        scheduler_output = (
+                            args[0] if args else kwargs.get("scheduler_output")
+                        )
+                    elif native.__name__ == "sample_tokens":
+                        scheduler_output = getattr(
+                            getattr(worker.model_runner, "execute_model_state", None),
+                            "scheduler_output", None)
+                    parent = getattr(scheduler_output, "frontier_step_id", None)
+                    if parent is None:
+                        trace.missing_parents += 1
+                    trace.record("worker_begin", scheduler_output,
+                                 method=native.__name__,
+                                 scope_id=scope, parent_id=parent)
+                except Exception as observer_error:
+                    trace.error = type(observer_error).__name__
+                    logger.exception(
+                        "Frontier observer preparation failed; trace incomplete"
                     )
-                elif native.__name__ == "sample_tokens":
-                    scheduler_output = getattr(
-                        getattr(worker.model_runner, "execute_model_state", None),
-                        "scheduler_output", None)
-                parent = getattr(scheduler_output, "frontier_step_id", None)
-                if parent is None:
-                    trace.missing_parents += 1
-                trace.record("worker_begin", scheduler_output, method=native.__name__,
-                             scope_id=scope, parent_id=parent)
-            except Exception as observer_error:
-                trace.error = type(observer_error).__name__
-                logger.exception(
-                    "Frontier observer preparation failed; trace incomplete"
-                )
             context_token = _worker_call.set((trace, scheduler_output, scope, parent))
             try:
                 return native(worker, *args, **kwargs)
@@ -625,19 +679,22 @@ class FrontierTrace:
                 trace.worker_error = error
                 raise
             finally:
-                try:
-                    count = trace.count
-                    trace.record("worker_end", scheduler_output, method=native.__name__,
-                                 scope_id=scope, parent_id=parent, native_error=error,
-                                 completion="method_return" if error is None
-                                 else "method_error")
-                    if trace.count > count:
-                        trace.pending_scopes -= 1
-                except Exception as observer_error:
-                    trace.error = type(observer_error).__name__
-                    logger.exception("Frontier observer end failed; trace incomplete")
-                finally:
-                    _worker_call.reset(context_token)
+                with trace.record_lock:
+                    try:
+                        sequence = trace.record("worker_end", scheduler_output,
+                                     method=native.__name__,
+                                     scope_id=scope, parent_id=parent,
+                                     native_error=error,
+                                     completion="method_return" if error is None
+                                     else "method_error")
+                        if sequence is not None:
+                            trace.pending_scopes -= 1
+                    except Exception as observer_error:
+                        trace.error = type(observer_error).__name__
+                        logger.exception(
+                            "Frontier observer end failed; trace incomplete")
+                    finally:
+                        _worker_call.reset(context_token)
         return observe
 
     @staticmethod

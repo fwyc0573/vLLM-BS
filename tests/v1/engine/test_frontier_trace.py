@@ -329,6 +329,241 @@ class TestFrontierTrace(unittest.TestCase):
         footer = json.loads(trace.path.read_text().splitlines()[-1])
         self.assertEqual(footer["native_call_error_count"], 1)
 
+    def async_output_fixture(self, *, sync_error=None, output_error=None):
+        import ast
+        from contextlib import nullcontext
+        path = source.parent / "worker/gpu_model_runner.py"
+        body = next(n for n in ast.parse(path.read_text()).body
+                    if isinstance(n, ast.ClassDef)
+                    and n.name == "AsyncGPUModelRunnerOutput")
+        calls = []
+        def synchronize():
+            calls.append("synchronize")
+            if sync_error is not None:
+                raise sync_error
+            calls.append("synchronize_return")
+        def tolist():
+            self.assertIn("synchronize_return", calls)
+            calls.append("tolist")
+            if output_error is not None:
+                raise output_error
+            return [[7], [8]]
+        event = SimpleNamespace(synchronize=synchronize,
+                                record=lambda: calls.append("event_record"))
+        tensor = SimpleNamespace(shape=(2, 1), tolist=tolist)
+        tensor.to = lambda *a, **kw: calls.append((a, kw)) or tensor
+        stream = SimpleNamespace(wait_stream=lambda s: calls.append("wait_stream"))
+        namespace = dict(FrontierTrace=module.FrontierTrace,
+            AsyncModelRunnerOutput=object, torch=SimpleNamespace(cuda=SimpleNamespace(
+                Event=lambda **kw: event, current_stream=lambda: "default",
+                stream=lambda s: nullcontext())))
+        tree = ast.Module([ast.ImportFrom(module="__future__",
+            names=[ast.alias(name="annotations")], level=0), body], [])
+        exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), namespace)
+        result = SimpleNamespace()
+        return SimpleNamespace(calls=calls, result=result,
+            create=lambda: namespace["AsyncGPUModelRunnerOutput"](
+                result, tensor, None, [1], stream, 100))
+
+    def test_async_output_transports_creation_parent_across_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        trace, fixture = self.worker_trace(), self.async_output_fixture()
+        parent = SimpleNamespace(frontier_step_id="created",
+                                 total_num_scheduled_tokens=32)
+        worker = SimpleNamespace(frontier_trace=trace, model_runner=SimpleNamespace(
+            execute_model_state=SimpleNamespace(scheduler_output=parent)))
+        @module.FrontierTrace.on_worker_call
+        def sample_tokens(worker):
+            worker.model_runner.execute_model_state = None
+            return fixture.create()
+        output = sample_tokens(worker)
+        parent.frontier_step_id = "later_mutation"
+        other = SimpleNamespace(frontier_step_id="other", total_num_scheduled_tokens=1)
+        @module.FrontierTrace.on_worker_call
+        def execute_model(worker, scheduler_output):
+            return output.get_output()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            self.assertIs(executor.submit(execute_model, worker, other).result(),
+                          fixture.result)
+        rows = list(map(json.loads, trace.records.splitlines()))
+        ready = [r for r in rows if r["kind"] == "runner_async_output_ready"]
+        self.assertEqual(len(ready), 1)
+        self.assertEqual((ready[0]["step_id"], ready[0]["parent_id"],
+                          ready[0]["scope_id"], ready[0]["total_num_scheduled_tokens"]),
+                         ("created", "created", 1, 32))
+        self.assertEqual(ready[0]["completion"], "ready_event_synchronize_return")
+        self.assertEqual(fixture.result.sampled_token_ids, [[7], []])
+        self.assertEqual(fixture.calls.count("synchronize"), 1)
+        self.assertIsNone(module._worker_call.get())
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual(footer["pending_async_outputs"], 0)
+        self.assertFalse(footer["host_evidence_incomplete"])
+
+    def test_async_output_readiness_follows_sync_and_preserves_native_errors(self):
+        for site in (None, "synchronize", "assembly"):
+            with self.subTest(site=site):
+                failure = RuntimeError("native failure")
+                trace = self.worker_trace()
+                fixture = self.async_output_fixture(
+                    sync_error=failure if site == "synchronize" else None,
+                    output_error=failure if site == "assembly" else None)
+                parent = SimpleNamespace(frontier_step_id="p",
+                                         total_num_scheduled_tokens=1)
+                worker = SimpleNamespace(frontier_trace=trace)
+                @module.FrontierTrace.on_worker_call
+                def execute_model(worker, scheduler_output):
+                    return fixture.create()
+                output = execute_model(worker, parent)
+                original = trace.record
+                def record(kind, *args, **kwargs):
+                    if kind == "runner_async_output_ready":
+                        self.assertEqual(fixture.calls[-1], "synchronize_return")
+                    return original(kind, *args, **kwargs)
+                with patch.object(trace, "record", side_effect=record):
+                    if site is None:
+                        self.assertIs(output.get_output(), fixture.result)
+                    else:
+                        with self.assertRaises(RuntimeError) as raised:
+                            output.get_output()
+                        self.assertIs(raised.exception, failure)
+                rows = list(map(json.loads, trace.records.splitlines()))
+                self.assertEqual(sum(r["kind"] == "runner_async_output_ready"
+                                     for r in rows), int(site != "synchronize"))
+                self.assertEqual(fixture.calls.count("synchronize"), 1)
+                trace.close()
+                footer = json.loads(trace.path.read_text().splitlines()[-1])
+                self.assertEqual(footer["pending_async_outputs"],
+                                 int(site == "synchronize"))
+                if site == "synchronize":
+                    self.assertTrue(footer["host_evidence_incomplete"])
+
+    def test_async_output_disabled_unknown_parent_and_faults_remain_unqualified(self):
+        for mode in ("disabled", "unknown", "record", "capacity"):
+            with self.subTest(mode=mode):
+                trace, fixture = self.worker_trace(), self.async_output_fixture()
+                worker = SimpleNamespace(frontier_trace=None if mode == "disabled"
+                                         else trace)
+                parent = SimpleNamespace(frontier_step_id=None if mode == "unknown"
+                                         else "p", total_num_scheduled_tokens=1)
+                @module.FrontierTrace.on_worker_call
+                def execute_model(worker, scheduler_output):
+                    return fixture.create()
+                output = execute_model(worker, parent)
+                original = trace.record
+                def record(kind, *args, **kwargs):
+                    if mode == "record" and kind == "runner_async_output_ready":
+                        raise ValueError("observer failure")
+                    return original(kind, *args, **kwargs)
+                if mode == "capacity":
+                    trace.capacity = len(trace.records)
+                with patch.object(trace, "record", side_effect=record), \
+                        patch.object(module.logger, "info",
+                                     side_effect=RuntimeError("logger failure")):
+                    self.assertIs(output.get_output(), fixture.result)
+                trace.close()
+                rows = list(map(json.loads, trace.path.read_text().splitlines()))
+                ready = [r for r in rows if r["kind"] == "runner_async_output_ready"]
+                self.assertEqual(len(ready), int(mode == "unknown"))
+                if mode == "unknown":
+                    self.assertIsNone(ready[0]["parent_id"])
+                    self.assertIsNone(ready[0]["step_id"])
+                if mode == "record":
+                    self.assertEqual(rows[-1]["observer_error"], "ValueError")
+                if mode == "capacity":
+                    self.assertEqual(rows[-1]["drop_count"], 1)
+                if mode != "disabled":
+                    self.assertTrue(rows[-1]["host_evidence_incomplete"])
+                self.assertEqual(rows[-1]["pending_async_outputs"],
+                                 int(mode in ("record", "capacity")))
+
+    def test_concurrent_records_keep_sequence_capacity_and_footer_consistent(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        trace = self.worker_trace()
+        first_clock, second_clock, release = Event(), Event(), Event()
+        def clock():
+            if not first_clock.is_set():
+                first_clock.set()
+                if not release.wait(3):
+                    raise AssertionError("test did not release first record")
+                return 1
+            second_clock.set()
+            return 2
+        with patch.object(module.time, "monotonic_ns", side_effect=clock), \
+                ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(trace.record, "first")
+            self.assertTrue(first_clock.wait(3))
+            second = executor.submit(trace.record, "second")
+            second_clock.wait(0.1)
+            release.set()
+            first.result()
+            second.result()
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual([(r["kind"], r["sequence"]) for r in rows[1:-1]],
+                         [("first", 1), ("second", 2)])
+        self.assertEqual((rows[-1]["record_count"], rows[-1]["final_sequence"]), (2, 2))
+        self.assertLessEqual(len(trace.records), trace.capacity)
+
+    def test_concurrent_capacity_check_and_close_use_complete_records(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        for mode in ("capacity", "close"):
+            with self.subTest(mode=mode):
+                trace = self.worker_trace()
+                entered, release, attempted = Event(), Event(), Event()
+                class Buffer(bytearray):
+                    def extend(self, value):
+                        if not entered.is_set():
+                            entered.set()
+                            if not release.wait(3):
+                                raise AssertionError("test did not release buffer")
+                        super().extend(value)
+                trace.records = Buffer()
+                row = dict(trace.identity, kind="item", sequence=1, time_ns=1)
+                trace.capacity = len((json.dumps(row) + "\n").encode())
+                def concurrent():
+                    attempted.set()
+                    return trace.record("item") if mode == "capacity" else trace.close()
+                with patch.object(module.time, "monotonic_ns", return_value=1), \
+                        ThreadPoolExecutor(max_workers=2) as executor:
+                    first = executor.submit(trace.record, "item")
+                    self.assertTrue(entered.wait(3))
+                    second = executor.submit(concurrent)
+                    self.assertTrue(attempted.wait(3))
+                    self.assertFalse(second.done())
+                    release.set()
+                    self.assertEqual(first.result(), 1)
+                    self.assertIsNone(second.result())
+                trace.close()
+                rows = list(map(json.loads, trace.path.read_text().splitlines()))
+                self.assertEqual(len(rows), 3)
+                self.assertEqual(rows[-1]["record_count"], 1)
+                self.assertEqual(rows[-1]["drop_count"], int(mode == "capacity"))
+                self.assertLessEqual(len(trace.records), trace.capacity)
+
+    def test_worker_end_cannot_borrow_another_retained_record(self):
+        trace = self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace)
+        parent = SimpleNamespace(frontier_step_id="p", total_num_scheduled_tokens=1)
+        original = trace.record
+        def record(kind, *args, **kwargs):
+            if kind == "worker_end":
+                original("runner_async_output_ready", step_id="older")
+                trace.capacity = len(trace.records)
+            return original(kind, *args, **kwargs)
+        result = object()
+        @module.FrontierTrace.on_worker_call
+        def execute_model(worker, scheduler_output):
+            return result
+        with patch.object(trace, "record", side_effect=record):
+            self.assertIs(execute_model(worker, parent), result)
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual((footer["pending_scopes"], footer["drop_count"]), (1, 1))
+        self.assertTrue(footer["host_evidence_incomplete"])
+
     def test_runner_host_phase_and_dispatch_do_not_claim_graph_execution(self):
         trace = self.worker_trace()
         runner = SimpleNamespace(frontier_trace=trace, use_async_spec_decode=False,
@@ -524,7 +759,7 @@ class TestFrontierTrace(unittest.TestCase):
         def record(kind, *args, **kwargs):
             if kind == "runner_graph_execution":
                 raise ValueError("observer serialization")
-            original(kind, *args, **kwargs)
+            return original(kind, *args, **kwargs)
         @module.FrontierTrace.on_worker_call
         def execute_model(worker, scheduler_output):
             return fixture.call()
@@ -563,7 +798,7 @@ class TestFrontierTrace(unittest.TestCase):
         def record(kind, *args, **kwargs):
             if kind == "worker_end":
                 raise ValueError("end record")
-            original(kind, *args, **kwargs)
+            return original(kind, *args, **kwargs)
         @module.FrontierTrace.on_worker_call
         def execute_model(worker, scheduler_output):
             return fixture.call()

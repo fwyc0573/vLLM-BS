@@ -344,6 +344,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                 has_fault = get_ep_all2all_manager().query_fault()
                 self._has_fault = has_fault.to("cpu", non_blocking=True)
             self.async_copy_ready_event.record()
+        FrontierTrace.bind_async_output(self)
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -352,6 +353,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         """
         max_gen_len = self.sampled_token_ids_cpu.shape[-1]
         self.async_copy_ready_event.synchronize()
+        FrontierTrace.record_async_output_ready(self)
 
         # Release the device tensors once the copy has completed.
         del self._logprobs_tensors
