@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Process-local host observations without controlling native execution."""
+"""Process-local observations without controlling native execution."""
 
 import json
 import logging
@@ -29,7 +29,7 @@ def _log_info(message, *args):
 
 
 class FrontierTrace:
-    """Buffer host records until native shutdown, without controlling execution."""
+    """Buffer observations until native shutdown, without controlling execution."""
 
     startup_order = (
         "post_distributed_baseline", "load_begin", "load_pre_exit", "load_return",
@@ -332,10 +332,10 @@ class FrontierTrace:
         with self.record_lock:
             if self.closed:
                 return
-            self.collect_forward_events()
             self.closed = True
             operation = "footer"
             try:
+                self.collect_forward_events()
                 _log_info(
                     "Frontier observer close started: path=%s process_instance=%s "
                     "native_error=%s", os.path.abspath(self.path),
@@ -509,7 +509,8 @@ class FrontierTrace:
                 if scheduler_output is not None:
                     fields["total_num_scheduled_tokens"] = (
                         scheduler_output.total_num_scheduled_tokens)
-                    forward = getattr(scheduler_output, "_frontier_forward_source", None)
+                    forward = getattr(
+                        scheduler_output, "_frontier_forward_source", None)
                     if forward is not None:
                         if forward[0] is not trace or forward[3] != parent:
                             raise ValueError("Forward/output source mismatch")

@@ -329,7 +329,9 @@ class TestFrontierTrace(unittest.TestCase):
         footer = json.loads(trace.path.read_text().splitlines()[-1])
         self.assertEqual(footer["native_call_error_count"], 1)
 
-    def test_forward_event_storage_preserves_identity_and_releases_completed_pairs(self):
+    def test_forward_event_storage_preserves_identity_and_releases_completed_pairs(
+        self,
+    ):
         from unittest.mock import Mock
         trace = self.worker_trace()
         parent = SimpleNamespace(frontier_step_id="step", total_num_scheduled_tokens=32)
@@ -405,7 +407,8 @@ class TestFrontierTrace(unittest.TestCase):
         for mode in ("clean", "parent", "wrong_object", "zero", "capacity"):
             with self.subTest(mode=mode):
                 trace = self.worker_trace()
-                parent = SimpleNamespace(total_num_scheduled_tokens=0 if mode == "zero" else 1)
+                parent = SimpleNamespace(
+                    total_num_scheduled_tokens=0 if mode == "zero" else 1)
                 token = module._worker_call.set((trace, parent, 1,
                                                 None if mode == "parent" else "p"))
                 if mode == "capacity":
@@ -414,7 +417,8 @@ class TestFrontierTrace(unittest.TestCase):
                 try:
                     with patch.dict("sys.modules", torch=SimpleNamespace(cuda=cuda)):
                         result = module.FrontierTrace.begin_forward(
-                            SimpleNamespace(frontier_trace=None if mode == "clean" else trace),
+                            SimpleNamespace(
+                                frontier_trace=None if mode == "clean" else trace),
                             SimpleNamespace() if mode == "wrong_object" else parent)
                     self.assertIsNone(result)
                     self.assertEqual(cuda.mock_calls, [])
@@ -484,7 +488,8 @@ class TestFrontierTrace(unittest.TestCase):
             record_function_or_nullcontext=lambda name: context(name))
         function = ast.parse("def execute_model(worker, scheduler_output):\n"
                              "    self = worker.model_runner\n").body[0]
-        function.body.extend([forward, ast.Return(ast.Name("model_output", ast.Load()))])
+        function.body.extend(
+            [forward, ast.Return(ast.Name("model_output", ast.Load()))])
         exec(compile(ast.fix_missing_locations(ast.Module([function], [])),
                      str(path), "exec"), names)
         cuda = SimpleNamespace(Event=Event, current_stream=lambda: stream)
@@ -495,7 +500,8 @@ class TestFrontierTrace(unittest.TestCase):
     def test_forward_device_events_bracket_native_forward_and_wait_for_completion(self):
         trace = self.worker_trace()
         fixture = self.forward_fixture(trace)
-        parent = SimpleNamespace(frontier_step_id="forward", total_num_scheduled_tokens=32)
+        parent = SimpleNamespace(
+            frontier_step_id="forward", total_num_scheduled_tokens=32)
         with patch.dict("sys.modules", torch=fixture.torch):
             self.assertIs(fixture.execute(fixture.worker, parent), fixture.result)
         calls = fixture.calls
@@ -506,7 +512,8 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertLess(calls.index(("record", 1, 1)),
                         calls.index(("exit", "connector")))
         trace.collect_forward_events()
-        self.assertFalse(any(call[0] == "elapsed" for call in calls if isinstance(call, tuple)))
+        self.assertFalse(any(call[0] == "elapsed" for call in calls
+                             if isinstance(call, tuple)))
         fixture.events[1].ready = True
         trace.collect_forward_events()
         trace.collect_forward_events()
@@ -520,7 +527,9 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertEqual(footer["device_timing_completed"], 1)
         self.assertFalse(footer["device_timing_incomplete"])
 
-    def test_forward_pairs_keep_execute_identity_across_streams_and_output_threads(self):
+    def test_forward_pairs_keep_execute_identity_across_streams_and_output_threads(
+        self,
+    ):
         from concurrent.futures import ThreadPoolExecutor
         trace = self.worker_trace()
         fixture = self.forward_fixture(trace)
@@ -548,7 +557,8 @@ class TestFrontierTrace(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as executor:
             executor.submit(outputs[0].get_output).result()
         rows = list(map(json.loads, trace.records.splitlines()))
-        timings = {r["forward_id"]: r for r in rows if r["kind"] == "runner_forward_device"}
+        timings = {r["forward_id"]: r for r in rows
+                   if r["kind"] == "runner_forward_device"}
         ready = [r for r in rows if r["kind"] == "runner_async_output_ready"]
         self.assertEqual([r["step_id"] for r in ready], ["p1", "p0"])
         self.assertEqual(len(timings), 2)
@@ -565,9 +575,11 @@ class TestFrontierTrace(unittest.TestCase):
         @module.FrontierTrace.on_worker_call
         def execute_model(worker, scheduler_output):
             return expected
-        with patch.object(trace, "collect_forward_events", side_effect=MemoryError("snapshot")):
+        with patch.object(trace, "collect_forward_events",
+                          side_effect=MemoryError("snapshot")):
             self.assertIs(execute_model(SimpleNamespace(frontier_trace=trace),
-                SimpleNamespace(frontier_step_id="p", total_num_scheduled_tokens=1)), expected)
+                SimpleNamespace(frontier_step_id="p", total_num_scheduled_tokens=1)),
+                expected)
         self.assertEqual(trace.error, "MemoryError")
         self.assertEqual(trace.pending_scopes, 0)
         self.assertIsNone(module._worker_call.get())
@@ -575,20 +587,87 @@ class TestFrontierTrace(unittest.TestCase):
     def test_forward_without_output_is_collected_by_next_worker_boundary(self):
         trace = self.worker_trace()
         fixture = self.forward_fixture(trace)
-        parent = SimpleNamespace(frontier_step_id="nonreturn", total_num_scheduled_tokens=32)
+        parent = SimpleNamespace(
+            frontier_step_id="nonreturn", total_num_scheduled_tokens=32)
         with patch.dict("sys.modules", torch=fixture.torch):
             fixture.execute(fixture.worker, parent)
         fixture.events[1].ready = True
         @module.FrontierTrace.on_worker_call
         def sample_tokens(worker):
             return None
-        fixture.worker.model_runner.execute_model_state = SimpleNamespace(scheduler_output=parent)
+        fixture.worker.model_runner.execute_model_state = SimpleNamespace(
+            scheduler_output=parent)
         self.assertIsNone(sample_tokens(fixture.worker))
         trace.close()
         footer = json.loads(trace.path.read_text().splitlines()[-1])
         self.assertEqual(footer["device_timing_completed"], 1)
         self.assertEqual(footer["pending_device_timings"], 0)
         self.assertFalse(footer["device_timing_incomplete"])
+
+    def test_forward_event_admission_and_failures_preserve_native_execution(self):
+        for fault in ("clean", "parent", "capacity", "allocate", "start", "end",
+                      "query", "elapsed", "pending", "native", "record"):
+            with self.subTest(fault=fault):
+                trace = self.worker_trace()
+                native_error = (RuntimeError("native forward")
+                                if fault == "native" else None)
+                fixture = self.forward_fixture(None if fault == "clean" else trace,
+                    fault=fault, native_error=native_error)
+                parent = SimpleNamespace(
+                    frontier_step_id=None if fault == "parent" else "p",
+                                         total_num_scheduled_tokens=32)
+                if fault == "capacity":
+                    trace.capacity = 1
+                with patch.dict("sys.modules", torch=fixture.torch):
+                    if native_error is None:
+                        self.assertIs(
+                            fixture.execute(fixture.worker, parent), fixture.result)
+                    else:
+                        with self.assertRaises(RuntimeError) as raised:
+                            fixture.execute(fixture.worker, parent)
+                        self.assertIs(raised.exception, native_error)
+                if fault in ("clean", "parent", "capacity", "allocate"):
+                    self.assertEqual(fixture.events, [])
+                if fault not in ("pending", "native"):
+                    for event in fixture.events:
+                        event.ready = True
+                if fault == "record":
+                    trace.capacity = len(trace.records)
+                trace.close()
+                rows = list(map(json.loads, trace.path.read_text().splitlines()))
+                self.assertFalse(any(r["kind"] == "runner_forward_device"
+                                     for r in rows))
+                if fault not in ("clean", "parent", "capacity"):
+                    self.assertTrue(rows[-1]["device_timing_incomplete"])
+                if fault in ("pending", "native"):
+                    self.assertEqual(rows[-1]["pending_device_timings"], 1)
+
+    def test_close_collection_failure_is_reported_without_escaping(self):
+        trace = self.worker_trace()
+        with patch.object(trace, "collect_forward_events",
+                          side_effect=MemoryError("snapshot")):
+            trace.close()
+        self.assertEqual(trace.flush_error, "MemoryError")
+        self.assertFalse(trace.path.exists())
+
+    def test_invalid_device_duration_never_becomes_a_numeric_record(self):
+        for duration in (0.0, -1.0, float("nan"), float("inf")):
+            with self.subTest(duration=duration):
+                trace = self.worker_trace()
+                fixture = self.forward_fixture(trace)
+                parent = SimpleNamespace(
+                    frontier_step_id="p", total_num_scheduled_tokens=32)
+                with patch.dict("sys.modules", torch=fixture.torch):
+                    fixture.execute(fixture.worker, parent)
+                fixture.events[1].ready = True
+                with patch.object(fixture.events[0], "elapsed_time",
+                                  return_value=duration):
+                    trace.close()
+                rows = list(map(json.loads, trace.path.read_text().splitlines()))
+                self.assertFalse(any(row["kind"] == "runner_forward_device"
+                                     for row in rows))
+                self.assertEqual(rows[-1]["device_timing_failed"], 1)
+                self.assertTrue(rows[-1]["device_timing_incomplete"])
 
     def async_output_fixture(self, *, sync_error=None, output_error=None):
         import ast
