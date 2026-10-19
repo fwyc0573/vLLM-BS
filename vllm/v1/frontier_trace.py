@@ -4,6 +4,7 @@
 
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -112,6 +113,9 @@ class FrontierTrace:
         self.sequence = self.steps = self.drops = self.pending = self.count = 0
         self.pending_scopes = self.missing_parents = self.worker_errors = 0
         self.pending_async_outputs = 0
+        self.forward_events = {}
+        self.device_timing_admitted = self.device_timing_completed = 0
+        self.device_timing_failed = 0
         self.worker_error = None
         self.error = self.flush_error = None
         self.closed = False
@@ -162,6 +166,92 @@ class FrontierTrace:
             except Exception as error:
                 self.error = type(error).__name__
                 logger.exception("Frontier observer record failed; trace incomplete")
+
+    @staticmethod
+    def begin_forward(runner, scheduler_output):
+        """Admit a source-parented stream interval before allocating its events."""
+        trace = getattr(runner, "frontier_trace", None)
+        if trace is None:
+            return None
+        forward_id = None
+        try:
+            context = _worker_call.get()
+            if (context is None or context[0] is not trace
+                    or context[1] is not scheduler_output or context[3] is None
+                    or scheduler_output.total_num_scheduled_tokens <= 0):
+                return None
+            with trace.record_lock:
+                fields = dict(step_id=context[3], parent_id=context[3],
+                              scope_id=context[2], execute_scope_id=context[2],
+                              total_num_scheduled_tokens=
+                                  scheduler_output.total_num_scheduled_tokens)
+                forward_id = trace.record("runner_forward_begin", **fields)
+                if forward_id is None:
+                    return None
+                trace.device_timing_admitted += 1
+                import torch
+                stream = torch.cuda.current_stream()
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                fields.update(forward_id=forward_id, device=str(stream.device),
+                              stream_id=stream.cuda_stream,
+                              forward_start_record_host_ns=time.monotonic_ns())
+                start.record(stream)
+                trace.forward_events[forward_id] = dict(
+                    start=start, end=end, stream=stream, fields=fields, ended=False)
+                scheduler_output._frontier_forward_source = (
+                    trace, forward_id, context[2])
+                return trace, forward_id
+        except Exception as error:
+            trace._forward_error(forward_id, error)
+
+    def _forward_error(self, forward_id, error):
+        with self.record_lock:
+            self.forward_events.pop(forward_id, None)
+            self.device_timing_failed += 1
+            self.error = type(error).__name__
+            _log_info("Frontier forward timing failed; trace incomplete: %s",
+                      type(error).__name__)
+
+    @staticmethod
+    def end_forward(source):
+        """Record the normal forward return on its original stream, without waiting."""
+        if source is None:
+            return
+        trace, forward_id = source
+        try:
+            with trace.record_lock:
+                pair = trace.forward_events[forward_id]
+                pair["end"].record(pair["stream"])
+                pair["fields"]["forward_end_record_host_ns"] = time.monotonic_ns()
+                pair["ended"] = True
+        except Exception as error:
+            trace._forward_error(forward_id, error)
+
+    def collect_forward_events(self, forward_id=None, *, completion="event_query"):
+        """Query each retained pair once without waiting for incomplete forwards."""
+        with self.record_lock:
+            selected = (list(self.forward_events) if forward_id is None
+                        else [forward_id])
+            for current in selected:
+                pair = self.forward_events.get(current)
+                if pair is None:
+                    continue
+                try:
+                    if not pair["ended"] or not pair["end"].query():
+                        continue
+                    elapsed = pair["start"].elapsed_time(pair["end"])
+                    if not math.isfinite(elapsed) or elapsed <= 0:
+                        raise ValueError("Invalid forward CUDA interval")
+                    retained = self.record("runner_forward_device", **pair["fields"],
+                        forward_device_ms=elapsed, measurement="cuda_event_elapsed",
+                        completion=completion)
+                    if retained is None:
+                        raise ValueError("Forward device record not retained")
+                    self.device_timing_completed += 1
+                    del self.forward_events[current]
+                except Exception as error:
+                    self._forward_error(current, error)
 
     @staticmethod
     def record_batch_queue(core, phase, scheduler_output=None, **fields):
@@ -242,6 +332,7 @@ class FrontierTrace:
         with self.record_lock:
             if self.closed:
                 return
+            self.collect_forward_events()
             self.closed = True
             operation = "footer"
             try:
@@ -274,6 +365,12 @@ class FrontierTrace:
                         nixl_prepare_unobserved=self.nixl_prepare_unobserved,
                         pending_scopes=self.pending_scopes,
                         pending_async_outputs=self.pending_async_outputs,
+                        device_timing_admitted=self.device_timing_admitted,
+                        device_timing_completed=self.device_timing_completed,
+                        device_timing_failed=self.device_timing_failed,
+                        pending_device_timings=len(self.forward_events),
+                        device_timing_incomplete=bool(self.forward_events
+                            or self.device_timing_failed or self.drops or self.error),
                                   missing_parent_count=self.missing_parents,
                                   native_call_error_count=self.worker_errors,
                                   native_call_error=self.worker_error,

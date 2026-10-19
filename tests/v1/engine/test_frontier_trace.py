@@ -329,6 +329,99 @@ class TestFrontierTrace(unittest.TestCase):
         footer = json.loads(trace.path.read_text().splitlines()[-1])
         self.assertEqual(footer["native_call_error_count"], 1)
 
+    def test_forward_event_storage_preserves_identity_and_releases_completed_pairs(self):
+        from unittest.mock import Mock
+        trace = self.worker_trace()
+        parent = SimpleNamespace(frontier_step_id="step", total_num_scheduled_tokens=32)
+        runner = SimpleNamespace(frontier_trace=trace)
+        start, end = Mock(), Mock()
+        end.query.return_value = False
+        start.elapsed_time.return_value = 2.5
+        stream = SimpleNamespace(device="cuda:0", cuda_stream=7)
+        cuda = SimpleNamespace(Event=Mock(side_effect=[start, end]),
+                               current_stream=Mock(return_value=stream))
+        token = module._worker_call.set((trace, parent, 17, "step"))
+        self.addCleanup(module._worker_call.reset, token)
+        with patch.dict("sys.modules", torch=SimpleNamespace(cuda=cuda)):
+            source = module.FrontierTrace.begin_forward(runner, parent)
+        start.record.assert_called_once_with(stream)
+        end.record.assert_not_called()
+        module.FrontierTrace.end_forward(source)
+        end.record.assert_called_once_with(stream)
+        trace.collect_forward_events()
+        start.elapsed_time.assert_not_called()
+        parent.frontier_step_id = "later"
+        end.query.return_value = True
+        trace.collect_forward_events()
+        trace.collect_forward_events()
+        self.assertFalse(trace.forward_events)
+        rows = [json.loads(row) for row in trace.records.splitlines()]
+        timed = [row for row in rows if row["kind"] == "runner_forward_device"]
+        self.assertEqual(len(timed), 1)
+        self.assertEqual((timed[0]["step_id"], timed[0]["execute_scope_id"],
+                          timed[0]["forward_device_ms"]), ("step", 17, 2.5))
+        start.synchronize.assert_not_called()
+        end.synchronize.assert_not_called()
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual(footer["device_timing_completed"], 1)
+        self.assertFalse(footer["device_timing_incomplete"])
+
+    def test_forward_begin_encoding_failure_keeps_device_footer_incomplete(self):
+        trace = self.worker_trace()
+        parent = SimpleNamespace(total_num_scheduled_tokens=1)
+        token = module._worker_call.set((trace, parent, 1, "p"))
+        try:
+            with patch.object(module.json, "dumps", side_effect=ValueError("encode")):
+                self.assertIsNone(module.FrontierTrace.begin_forward(
+                    SimpleNamespace(frontier_trace=trace), parent))
+        finally:
+            module._worker_call.reset(token)
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertTrue(footer["device_timing_incomplete"])
+
+    def test_incomplete_pair_does_not_hide_a_later_completed_stream(self):
+        from unittest.mock import Mock
+        for ended in (False, True):
+            with self.subTest(ended=ended):
+                trace = self.worker_trace()
+                incomplete, complete, start = Mock(), Mock(), Mock()
+                incomplete.query.return_value = False
+                complete.query.return_value = True
+                start.elapsed_time.return_value = 1.5
+                trace.forward_events = {
+                    1: dict(start=Mock(), end=incomplete, ended=ended, fields={}),
+                    2: dict(start=start, end=complete, ended=True,
+                            fields=dict(forward_id=2, stream_id=9))}
+                trace.collect_forward_events()
+                self.assertEqual(list(trace.forward_events), [1])
+                self.assertEqual(trace.device_timing_completed, 1)
+                self.assertEqual(incomplete.query.call_count, int(ended))
+                start.elapsed_time.assert_called_once_with(complete)
+
+    def test_forward_event_allocation_requires_retained_parented_positive_begin(self):
+        from unittest.mock import Mock
+        for mode in ("clean", "parent", "wrong_object", "zero", "capacity"):
+            with self.subTest(mode=mode):
+                trace = self.worker_trace()
+                parent = SimpleNamespace(total_num_scheduled_tokens=0 if mode == "zero" else 1)
+                token = module._worker_call.set((trace, parent, 1,
+                                                None if mode == "parent" else "p"))
+                if mode == "capacity":
+                    trace.capacity = 1
+                cuda = Mock()
+                try:
+                    with patch.dict("sys.modules", torch=SimpleNamespace(cuda=cuda)):
+                        result = module.FrontierTrace.begin_forward(
+                            SimpleNamespace(frontier_trace=None if mode == "clean" else trace),
+                            SimpleNamespace() if mode == "wrong_object" else parent)
+                    self.assertIsNone(result)
+                    self.assertEqual(cuda.mock_calls, [])
+                    self.assertFalse(trace.forward_events)
+                finally:
+                    module._worker_call.reset(token)
+
     def async_output_fixture(self, *, sync_error=None, output_error=None):
         import ast
         from contextlib import nullcontext
