@@ -2697,6 +2697,84 @@ class TestFrontierTrace(unittest.TestCase):
                     self.assertEqual(footer["frontend_trace_incomplete"],
                                      fault in ("native", "record"))
 
+    def test_native_frontend_route_and_terminal_ownership_preserve_choices(self):
+        import ast
+        import asyncio
+        import sys
+        from collections import Counter
+        path = source.parent / "engine/core_client.py"
+        owner = next(n for n in ast.parse(path.read_text()).body
+                     if isinstance(n, ast.ClassDef) and n.name == "DPLBAsyncMPClient")
+        methods = [n for n in owner.body if isinstance(n, (ast.FunctionDef,
+                   ast.AsyncFunctionDef)) and n.name in
+                   ("get_core_engine_for_request", "process_engine_outputs")]
+        cases = ("burst", "pressure", "explicit", "late", "native")
+        for case, fault in product(cases, (None, "off", "record", "read", "capacity")):
+            with self.subTest(case=case, fault=fault):
+                trace = module.FrontierTrace(self.inputs, None)
+                trace.capacity = 1 if fault == "capacity" else 100000
+                engines = [b"\x02\x00", b"\x03\x00"]
+                client = SimpleNamespace(frontier_trace=None if fault == "off" else
+                    trace, core_engines=engines, engine_ranks_managed=[2, 3],
+                    lb_engines=[[2, 0, 1.0], [0, 3, 0.0]] if case == "pressure"
+                        else [[0, 0, 0.0], [0, 0, 0.0]],
+                    engine_inflight=Counter(), reqs_in_flight={}, eng_start_index=0,
+                    client_index=5, client_count=8, current_wave=7, engines_running=True)
+                if fault == "read":
+                    del client.current_wave
+                calls, native_error = [], RuntimeError("native late routing")
+                def late(params, count):
+                    calls.append((params, count))
+                    if case == "native":
+                        raise native_error
+                    return 1 if case == "late" else None
+                namespace = dict(FrontierTrace=module.FrontierTrace, sys=sys,
+                    EngineCoreRequest=object, EngineIdentity=bytes, EngineCoreOutputs=object,
+                    get_late_interaction_engine_index=late)
+                exec(compile(ast.Module(methods, []), str(path), "exec"), namespace)
+                route, release = (namespace[name] for name in
+                                  ("get_core_engine_for_request", "process_engine_outputs"))
+                with patch.object(trace, "record", side_effect=(
+                        RuntimeError("observer") if fault == "record" else None),
+                        wraps=trace.record):
+                    for index in range(2):
+                        request = SimpleNamespace(request_id=str(index),
+                            data_parallel_rank=1 if case == "explicit" else None,
+                            pooling_params=None)
+                        if case == "native":
+                            with self.assertRaises(RuntimeError) as raised:
+                                route(client, request)
+                            self.assertIs(raised.exception, native_error)
+                        else:
+                            selected = route(client, request)
+                            expected = (1 if case in ("explicit", "late") else
+                                        1 - index if case == "pressure" else index)
+                            self.assertIs(selected, engines[expected])
+                            self.assertIs(client.reqs_in_flight[str(index)], selected)
+                    before_release = dict(client.engine_inflight)
+                    finished = SimpleNamespace(finished_requests=["0", "unknown", "0"],
+                                               engine_index=3)
+                    asyncio.run(release(client, finished))
+                    self.assertNotIn("0", client.reqs_in_flight)
+                    self.assertEqual(sum(client.engine_inflight.values()),
+                                     0 if case == "native" else 1)
+                self.assertEqual(len(calls), 0 if case == "explicit" else 2)
+                rows = list(map(json.loads, trace.records.splitlines()))
+                if fault is None:
+                    self.assertEqual([r["phase"] for r in rows],
+                        ["route_begin"] * 2 if case == "native" else
+                        ["route_begin", "route_choice"] * 2 + ["terminal_release"])
+                    self.assertTrue(all(r["parent_id"] is None for r in rows))
+                    self.assertEqual(rows[0]["inflight_counts"], [0, 0])
+                    self.assertEqual(rows[0]["engine_ids"], ["0200", "0300"])
+                    if case != "native":
+                        self.assertEqual(rows[-2]["inflight_counts"],
+                                         [before_release.get(e, 0) for e in engines])
+                        self.assertEqual(rows[-1]["output_engine_index"], 3)
+                        self.assertEqual(rows[-1]["request_id"], "0")
+                else:
+                    self.assertEqual(rows, [])
+
     def test_pending_deferred_list_prevents_complete_footer(self):
         trace = module.FrontierTrace(self.inputs, 0)
         scheduler, request, blocks, calls, _ = self.release_scheduler(trace)

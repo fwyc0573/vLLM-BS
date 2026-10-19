@@ -1472,6 +1472,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self.frontier_trace = FrontierTrace.from_env(None, frontend=self)
 
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
+        FrontierTrace.record_frontend(self, "route_begin", request=request)
         # Engines are in rank order.
         if (eng_index := request.data_parallel_rank) is None and (
             eng_index := get_late_interaction_engine_index(
@@ -1522,6 +1523,10 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Record which engine is chosen for this request, to handle aborts.
         self.reqs_in_flight[request.request_id] = chosen_engine
         self.engine_inflight[chosen_engine] += 1
+        FrontierTrace.record_frontend(
+            self, "route_choice", request=request, engine=chosen_engine,
+            selected_engine_index=eng_index,
+        )
         return chosen_engine
 
     async def call_utility_async(self, method: str, *args) -> Any:
@@ -1543,6 +1548,10 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             for req_id in outputs.finished_requests:
                 if (engine := self.reqs_in_flight.pop(req_id, None)) is not None:
                     self.engine_inflight[engine] -= 1
+                    FrontierTrace.record_frontend(
+                        self, "terminal_release", request_id=req_id, engine=engine,
+                        output_engine_index=outputs.engine_index,
+                    )
 
     @staticmethod
     async def eep_process_engine_core_notification(

@@ -187,6 +187,32 @@ class FrontierTrace:
                 logger.exception("Frontier observer record failed; trace incomplete")
 
     @staticmethod
+    def record_frontend(client, phase, *, request=None, request_id=None,
+                        engine=None, **fields):
+        """Observe the actual client snapshot and ownership without rerouting."""
+        trace = getattr(client, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            if request is not None:
+                request_id = request.request_id
+                fields["requested_rank"] = request.data_parallel_rank
+            trace.record("frontend", parent_id=None, phase=phase,
+                request_id=request_id, selected_engine_id=(
+                    engine.hex() if engine is not None else None),
+                engine_ids=[value.hex() for value in client.core_engines],
+                engine_ranks=list(client.engine_ranks_managed),
+                load_counts=[list(value) for value in client.lb_engines],
+                inflight_counts=[client.engine_inflight[value]
+                                 for value in client.core_engines],
+                scan_start=client.eng_start_index, client_index=client.client_index,
+                client_count=client.client_count, current_wave=client.current_wave,
+                engines_running=client.engines_running, **fields)
+        except Exception as error:
+            trace.error = type(error).__name__
+            _log_info("Frontier frontend observation failed: %s", trace.error)
+
+    @staticmethod
     def record_scheduler_request(scheduler, phase, request, **fields):
         """Observe request state without assigning an unavailable output parent."""
         trace = getattr(scheduler, "frontier_trace", None)
