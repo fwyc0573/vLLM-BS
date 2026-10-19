@@ -2761,6 +2761,9 @@ class Scheduler(SchedulerInterface):
                 # reallocated, so the skipped blocks need no handling.)
                 self.kv_cache_manager.free(request)
 
+            FrontierTrace.record_scheduler_request(
+                self, "remote_receive_applied", request, failed=True,
+            )
             self.failed_recving_kv_req_ids.remove(request.request_id)
         else:
             # Now that the blocks are ready, actually cache them.
@@ -2771,6 +2774,9 @@ class Scheduler(SchedulerInterface):
             # in order to be able to sample the next token
             if request.num_computed_tokens == request.num_tokens:
                 request.num_computed_tokens = request.num_tokens - 1
+            FrontierTrace.record_scheduler_request(
+                self, "remote_receive_applied", request, failed=False,
+            )
 
         self.finished_recving_kv_req_ids.remove(request.request_id)
 
@@ -2789,6 +2795,9 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.PREEMPTED
             else:
                 request.status = RequestStatus.WAITING
+            FrontierTrace.record_scheduler_request(
+                self, "remote_promoted", request,
+            )
             return True
 
         if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
@@ -2829,6 +2838,10 @@ class Scheduler(SchedulerInterface):
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
             req = self.requests[req_id]
+            FrontierTrace.record_scheduler_request(
+                self, "remote_receive_notified", req,
+                failed=req_id in self.failed_recving_kv_req_ids,
+            )
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
             else:

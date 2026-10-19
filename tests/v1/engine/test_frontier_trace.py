@@ -2426,3 +2426,93 @@ class TestFrontierTrace(unittest.TestCase):
                 self.assertFalse(hasattr(scheduler, "frontier_trace"))
             else:
                 self.assertIs(scheduler.frontier_trace, recorder)
+
+    def test_scheduler_receive_and_promotion_keep_native_state_and_failures(self):
+        import ast
+        from enum import Enum
+        path = source.parent / "core/sched/scheduler.py"
+        names = ("_update_waiting_for_remote_kv", "_try_promote_blocked_waiting_request",
+                 "_update_from_kv_xfer_finished")
+        bodies = [n for n in ast.walk(ast.parse(path.read_text()))
+                  if isinstance(n, ast.FunctionDef) and n.name in names]
+        status = Enum("Status", "WAITING_FOR_REMOTE_KVS WAITING PREEMPTED")
+        cases = ((False, 8, 0), (False, 8, 1), (True, 4, 0), (True, 0, 0))
+        faults = (None, "off", "record", "capacity", "native")
+        for case, fault in product(cases, faults):
+            failed, computed, preemptions = case
+            with self.subTest(case=case, fault=fault):
+                trace = module.FrontierTrace(self.inputs, 0)
+                trace.capacity = 1 if fault == "capacity" else 100000
+                request = SimpleNamespace(request_id="d", num_tokens=8,
+                    num_computed_tokens=computed, num_preemptions=preemptions,
+                    kv_transfer_params={}, status=status.WAITING_FOR_REMOTE_KVS)
+                calls = []
+                native_error = RuntimeError("native cache")
+                def cache(*args):
+                    calls.append(args)
+                    if fault == "native":
+                        raise native_error
+                pool = SimpleNamespace(num_gpu_blocks=5,
+                    free_block_queue=SimpleNamespace(num_free_blocks=3))
+                scheduler = SimpleNamespace(frontier_trace=None if fault == "off"
+                    else trace, requests={"d": request}, sched_step_seq=7,
+                    processed_step_seq=6, needs_kv_cache_zeroing=False,
+                    finished_recving_kv_req_ids=set(),
+                    failed_recving_kv_req_ids={"d"} if failed else set(),
+                    kv_cache_manager=SimpleNamespace(block_pool=pool,
+                        cache_blocks=cache, free=cache),
+                    connector=SimpleNamespace(engine_id="d-engine",
+                        update_connector_output=lambda output: None))
+                namespace = dict(FrontierTrace=module.FrontierTrace,
+                    Request=object, RequestStatus=status, KVConnectorOutput=object,
+                    logger=module.logger)
+                exec(compile(ast.Module(bodies, []), str(path), "exec"), namespace)
+                for name in names:
+                    setattr(scheduler, name, namespace[name].__get__(scheduler))
+                self.assertFalse(
+                    scheduler._try_promote_blocked_waiting_request(request))
+                self.assertEqual(calls, [])
+                recording = (patch.object(trace, "record",
+                             side_effect=RuntimeError("observer"))
+                             if fault == "record" else
+                             patch.object(trace, "record", wraps=trace.record))
+                with recording:
+                    scheduler._update_from_kv_xfer_finished(SimpleNamespace(
+                        finished_recving={"d"}, finished_sending=set()))
+                    self.assertEqual(scheduler.finished_recving_kv_req_ids, {"d"})
+                    self.assertIs(request.status, status.WAITING_FOR_REMOTE_KVS)
+                    if fault == "native":
+                        with self.assertRaises(RuntimeError) as raised:
+                            scheduler._try_promote_blocked_waiting_request(request)
+                        self.assertIs(raised.exception, native_error)
+                    else:
+                        self.assertTrue(
+                            scheduler._try_promote_blocked_waiting_request(request))
+                        self.assertIs(request.status,
+                            status.PREEMPTED if preemptions else status.WAITING)
+                        self.assertEqual(request.num_computed_tokens,
+                                         computed if failed else 7)
+                        self.assertEqual(scheduler.finished_recving_kv_req_ids, set())
+                        self.assertEqual(scheduler.failed_recving_kv_req_ids, set())
+                self.assertEqual(len(calls), 1)
+                self.assertIs(calls[0][0], request)
+                self.assertEqual(len(calls[0]), 1 if failed and not computed else 2)
+                rows = list(map(json.loads, trace.records.splitlines()))
+                if fault in (None, "native"):
+                    expected = ["remote_receive_notified"]
+                    if fault is None:
+                        expected += ["remote_receive_applied", "remote_promoted"]
+                    self.assertEqual([r["phase"] for r in rows], expected)
+                    self.assertEqual(rows[0]["failed"], failed)
+                    self.assertTrue(all(r["parent_id"] is None for r in rows))
+                    if fault is None:
+                        self.assertEqual(rows[1]["failed"], failed)
+                        self.assertEqual(rows[1]["request_status"],
+                                         "WAITING_FOR_REMOTE_KVS")
+                        self.assertEqual(rows[2]["request_status"], request.status.name)
+                else:
+                    self.assertEqual(rows, [])
+                    if fault == "record":
+                        self.assertEqual(trace.error, "RuntimeError")
+                    if fault == "capacity":
+                        self.assertGreater(trace.drops, 0)
