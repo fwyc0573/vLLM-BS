@@ -2775,6 +2775,87 @@ class TestFrontierTrace(unittest.TestCase):
                 else:
                     self.assertEqual(rows, [])
 
+    def test_frontend_observes_only_latest_accepted_stats_without_draining_again(self):
+        import ast
+        import asyncio
+        from collections import Counter, deque
+        path = source.parent / "engine/core_client.py"
+        tree = ast.parse(path.read_text())
+        start = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                     and ast.unparse(n) == "buf = None")
+        body = next(n.body for n in ast.walk(tree)
+                    if isinstance(getattr(n, "body", None), list) and start in n.body)
+        loop = ast.parse("for iteration in [0]:\n    pass").body[0]
+        loop.body = body[body.index(start):]
+        function = ast.parse("def accept_stats():\n    pass").body[0]
+        function.body = [loop]
+        faults = (None, "off", "record", "read", "capacity", "native")
+        for case, fault in product(("counts", "wave", "empty"), faults):
+            with self.subTest(case=case, fault=fault):
+                trace = module.FrontierTrace(self.inputs, None)
+                trace.capacity = 1 if fault == "capacity" else 100000
+                old_counts = [[8, 0, 0.0], [0, 1, 0.2]]
+                client = SimpleNamespace(frontier_trace=None if fault == "off" else
+                    trace, core_engines=[b"\x02\x00", b"\x03\x00"],
+                    engine_ranks_managed=[2, 3], lb_engines=old_counts,
+                    engine_inflight=Counter(), client_index=5, client_count=8,
+                    eng_start_index=0, current_wave=7, engines_running=True)
+                if fault == "read":
+                    del client.engine_inflight
+                counts = [[99, 0, 0.0], [99, 0, 0.0], [0, 4, 0.5], [3, 1, 0.9]]
+                latest = (counts if case == "counts" else None, 9, False)
+                pending = deque([] if case == "empty" else [(counts, 8, True), latest])
+                polls, decoded = [], []
+                class Again(Exception):
+                    pass
+                def recv(*, flags):
+                    polls.append(flags)
+                    if not pending:
+                        return SimpleNamespace(exception=lambda: Again())
+                    value = pending.popleft()
+                    return SimpleNamespace(exception=lambda: None, result=lambda: value)
+                native_error = RuntimeError("native decode")
+                def decode(value):
+                    decoded.append(value)
+                    if fault == "native":
+                        raise native_error
+                    return value
+                namespace = dict(self=client, socket=SimpleNamespace(recv=recv),
+                    zmq=SimpleNamespace(Again=Again, NOBLOCK=object()), asyncio=asyncio,
+                    msgspec=SimpleNamespace(msgpack=SimpleNamespace(decode=decode)),
+                    FrontierTrace=module.FrontierTrace, logger=module.logger)
+                exec(compile(ast.fix_missing_locations(ast.Module([function], [])),
+                             str(path), "exec"), namespace)
+                with patch.object(trace, "record", side_effect=(
+                        RuntimeError("observer") if fault == "record" else None),
+                        wraps=trace.record):
+                    if fault == "native" and case != "empty":
+                        with self.assertRaises(RuntimeError) as raised:
+                            namespace["accept_stats"]()
+                        self.assertIs(raised.exception, native_error)
+                    else:
+                        namespace["accept_stats"]()
+                self.assertEqual(len(polls), 1 if case == "empty" else 3)
+                self.assertEqual(decoded, [] if case == "empty" else [latest])
+                accepted = case != "empty" and fault != "native"
+                self.assertEqual(client.current_wave, 9 if accepted else 7)
+                self.assertEqual(client.engines_running, not accepted)
+                if accepted and case == "counts":
+                    self.assertEqual(client.lb_engines, counts[2:4])
+                    self.assertIs(client.lb_engines[0], counts[2])
+                else:
+                    self.assertIs(client.lb_engines, old_counts)
+                rows = list(map(json.loads, trace.records.splitlines()))
+                if fault is None and accepted:
+                    self.assertEqual(len(rows), 1)
+                    row = rows[0]
+                    self.assertEqual((row["phase"], row["current_wave"],
+                                      row["counts_present"], row["load_counts"]),
+                                     ("stats_accepted", 9, case == "counts",
+                                      client.lb_engines))
+                else:
+                    self.assertEqual(rows, [])
+
     def test_pending_deferred_list_prevents_complete_footer(self):
         trace = module.FrontierTrace(self.inputs, 0)
         scheduler, request, blocks, calls, _ = self.release_scheduler(trace)

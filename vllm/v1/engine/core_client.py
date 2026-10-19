@@ -1407,6 +1407,9 @@ class DPAsyncMPClient(AsyncMPClient):
                         logger.debug(
                             "Received counts: %s (%s)", sliced_counts, count_slice
                         )
+                    FrontierTrace.record_frontend(
+                        self, "stats_accepted", counts_present=counts is not None,
+                    )
 
         resources.stats_update_task = asyncio.create_task(
             run_engine_stats_update_task()
