@@ -10,10 +10,12 @@ import sys
 import time
 import uuid
 import weakref
+from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+_worker_call = ContextVar("frontier_worker_call", default=None)
 
 
 def _log_info(message, *args):
@@ -341,6 +343,26 @@ class FrontierTrace:
             logger.exception("Frontier runner dispatch failed; trace incomplete")
 
     @staticmethod
+    def record_graph_execution(cudagraph_mode, batch_descriptor, execution):
+        """Observe an actual wrapper host return, without device completion."""
+        context = _worker_call.get()
+        if context is None:
+            return
+        trace, scheduler_output, scope, parent = context
+        try:
+            descriptor = {key: getattr(batch_descriptor, key) for key in (
+                "num_tokens", "num_reqs", "uniform", "has_lora", "num_active_loras")}
+            trace.record("runner_graph_execution", scheduler_output,
+                         scope_id=scope, parent_id=parent,
+                         cudagraph_mode=cudagraph_mode.name,
+                         batch_descriptor=descriptor, graph_execution=execution,
+                         completion="host_return")
+        except Exception as error:
+            trace.error = type(error).__name__
+            _log_info("Frontier graph observation failed; trace incomplete: %s",
+                      type(error).__name__)
+
+    @staticmethod
     def record_runner_skip(runner, scheduler_output, reason):
         """Record native early exits without inventing dispatch or padding."""
         trace = getattr(runner, "frontier_trace", None)
@@ -568,6 +590,7 @@ class FrontierTrace:
                 logger.exception(
                     "Frontier observer preparation failed; trace incomplete"
                 )
+            context_token = _worker_call.set((trace, scheduler_output, scope, parent))
             try:
                 return native(worker, *args, **kwargs)
             except BaseException as native_error:
@@ -587,6 +610,8 @@ class FrontierTrace:
                 except Exception as observer_error:
                     trace.error = type(observer_error).__name__
                     logger.exception("Frontier observer end failed; trace incomplete")
+                finally:
+                    _worker_call.reset(context_token)
         return observe
 
     @staticmethod

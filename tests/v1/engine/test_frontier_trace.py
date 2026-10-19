@@ -353,6 +353,246 @@ class TestFrontierTrace(unittest.TestCase):
         self.assertEqual((rows[2]["cudagraph_mode"], rows[2]["num_tokens_padded"],
                           rows[2]["graph_execution"]), ("PIECEWISE", 8, "unknown"))
 
+    def graph_wrapper_call(self):
+        """Execute the native wrapper method with CPU-only CUDA boundary stubs."""
+        import ast
+        import dataclasses
+        from collections import namedtuple
+        from contextlib import ExitStack, nullcontext
+        from enum import Enum
+        from typing import Any
+        fixture = SimpleNamespace(calls=[], output=object(), error=None)
+        mode = Enum("Mode", "NONE FULL PIECEWISE")
+        descriptor = namedtuple("Descriptor", (
+            "num_tokens num_reqs uniform has_lora num_active_loras"))(8, 2, True,
+                                                                    False, 0)
+        fixture.context = SimpleNamespace(batch_descriptor=descriptor,
+                                         cudagraph_runtime_mode=mode.FULL)
+        def native(name):
+            fixture.calls.append(name)
+            if fixture.error is not None and fixture.error[0] == name:
+                raise fixture.error[1]
+            return fixture.output
+        class Graph:
+            def replay(self):
+                native("replay")
+        torch = SimpleNamespace(Tensor=type("Tensor", (), {}),
+            cuda=SimpleNamespace(CUDAGraph=Graph,
+                                 graph=lambda *a, **kw: nullcontext()))
+        namespace = dict(__name__=__name__, Any=Any, dataclasses=dataclasses,
+            torch=torch, BatchDescriptor=type(descriptor), CUDAGraphMode=mode,
+            ExitStack=ExitStack, FrontierTrace=module.FrontierTrace,
+            is_forward_context_available=lambda: fixture.context is not None,
+            get_forward_context=lambda: fixture.context,
+            validate_cudagraph_capturing_enabled=lambda: native("validate"),
+            set_graph_pool_id=lambda _: native("pool"),
+            current_platform=SimpleNamespace(graph_pool_handle=lambda: "pool"),
+            current_stream=lambda: None, weak_ref_tensors=lambda value: value,
+            get_offloader=lambda: SimpleNamespace(
+                sync_prev_onload=lambda: native("sync"),
+                join_after_forward=lambda: native("join")),
+            compilation_counter=SimpleNamespace(num_cudagraph_captured=0))
+        path = source.parents[1] / "compilation/cuda_graph.py"
+        tree = ast.parse(path.read_text())
+        entry = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "CUDAGraphEntry")
+        wrapper = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                       and n.name == "CUDAGraphWrapper")
+        call = next(n for n in wrapper.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "__call__")
+        exec(compile(ast.Module([entry, call], []), str(path), "exec"), namespace)
+        fixture.wrapper = SimpleNamespace(runnable=lambda: native("forward"),
+            runtime_mode=mode.FULL, concrete_cudagraph_entries={}, graph_pool=None,
+            is_debugging_mode=False, cudagraph_options=SimpleNamespace(
+                debug_log_enable=False, gc_disable=False, weak_ref_output=False))
+        fixture.call = lambda: namespace["__call__"](fixture.wrapper)
+        fixture.mode = mode
+        return fixture
+
+    def test_graph_host_returns_retain_enclosing_worker_identity(self):
+        fixture = self.graph_wrapper_call()
+        trace = self.worker_trace()
+        parent = SimpleNamespace(frontier_step_id="original",
+                                 total_num_scheduled_tokens=8)
+        worker = SimpleNamespace(frontier_trace=trace)
+        @module.FrontierTrace.on_worker_call
+        def execute_model(worker, scheduler_output):
+            self.assertIs(fixture.call(), fixture.output)
+            return fixture.call()
+        self.assertIs(execute_model(worker, parent), fixture.output)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        graphs = [r for r in rows if r["kind"] == "runner_graph_execution"]
+        self.assertEqual([r["graph_execution"] for r in graphs], ["capture", "replay"])
+        self.assertEqual([(r["step_id"], r["parent_id"], r["scope_id"])
+                          for r in graphs], [("original", "original", 1)] * 2)
+        self.assertEqual([r["completion"] for r in graphs], ["host_return"] * 2)
+        self.assertEqual([r["cudagraph_mode"] for r in graphs], ["FULL"] * 2)
+        self.assertEqual(graphs[0]["batch_descriptor"], dict(
+            num_tokens=8, num_reqs=2, uniform=True, has_lora=False, num_active_loras=0))
+        self.assertEqual(fixture.calls, ["validate", "pool", "sync", "forward",
+                                         "join", "sync", "replay"])
+        self.assertFalse(rows[-1]["run_verified"])
+
+    def test_nested_graph_calls_restore_the_actual_enclosing_worker(self):
+        fixture, trace = self.graph_wrapper_call(), self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace)
+        outer = SimpleNamespace(frontier_step_id="outer", total_num_scheduled_tokens=8)
+        inner = SimpleNamespace(frontier_step_id="inner", total_num_scheduled_tokens=8)
+        @module.FrontierTrace.on_worker_call
+        def execute_model(worker, scheduler_output):
+            self.assertIs(fixture.call(), fixture.output)
+            if scheduler_output is outer:
+                execute_model(worker, inner)
+                self.assertIs(fixture.call(), fixture.output)
+            return fixture.output
+        self.assertIs(execute_model(worker, outer), fixture.output)
+        before = bytes(trace.records)
+        self.assertIs(fixture.call(), fixture.output)
+        self.assertEqual(bytes(trace.records), before)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        graphs = [r for r in rows if r["kind"] == "runner_graph_execution"]
+        self.assertEqual([(r["parent_id"], r["scope_id"]) for r in graphs],
+                         [("outer", 1), ("inner", 3), ("outer", 1)])
+
+    def test_graph_bypass_and_disabled_observer_do_not_fabricate_execution(self):
+        for bypass in ("unobserved", "none", "mismatch", "no_context", "disabled"):
+            with self.subTest(bypass=bypass):
+                fixture, trace = self.graph_wrapper_call(), self.worker_trace()
+                parent = SimpleNamespace(frontier_step_id="p",
+                                         total_num_scheduled_tokens=8)
+                if bypass == "none":
+                    fixture.context.cudagraph_runtime_mode = fixture.mode.NONE
+                elif bypass == "mismatch":
+                    fixture.context.cudagraph_runtime_mode = fixture.mode.PIECEWISE
+                elif bypass == "no_context":
+                    fixture.context = None
+                worker = SimpleNamespace(frontier_trace=(
+                    None if bypass == "disabled" else trace))
+                @module.FrontierTrace.on_worker_call
+                def execute_model(worker, scheduler_output):
+                    return fixture.call()
+                if bypass == "unobserved":
+                    self.assertIs(fixture.call(), fixture.output)
+                elif bypass == "disabled":
+                    with patch.object(module.json, "dumps",
+                                      side_effect=AssertionError), \
+                            patch.object(module.time, "monotonic_ns",
+                                         side_effect=AssertionError):
+                        self.assertIs(execute_model(worker, parent), fixture.output)
+                else:
+                    self.assertIs(execute_model(worker, parent), fixture.output)
+                trace.close()
+                rows = list(map(json.loads, trace.path.read_text().splitlines()))
+                self.assertFalse(any(r["kind"] == "runner_graph_execution"
+                                     for r in rows))
+
+    def test_failed_graph_call_keeps_native_exception_and_no_success_record(self):
+        for operation in ("validate", "forward", "join", "replay"):
+            with self.subTest(operation=operation):
+                fixture, trace = self.graph_wrapper_call(), self.worker_trace()
+                if operation == "replay":
+                    fixture.call()
+                error = SystemExit(7) if operation == "forward" else RuntimeError(
+                    operation)
+                fixture.error = operation, error
+                parent = SimpleNamespace(frontier_step_id="p",
+                                         total_num_scheduled_tokens=8)
+                worker = SimpleNamespace(frontier_trace=trace)
+                @module.FrontierTrace.on_worker_call
+                def execute_model(worker, scheduler_output):
+                    return fixture.call()
+                with self.assertRaises(type(error)) as raised:
+                    execute_model(worker, parent)
+                self.assertIs(raised.exception, error)
+                fixture.error = None
+                before = bytes(trace.records)
+                fixture.call()
+                self.assertEqual(bytes(trace.records), before)
+                trace.close()
+                rows = list(map(json.loads, trace.path.read_text().splitlines()))
+                self.assertFalse(any(r["kind"] == "runner_graph_execution"
+                                     for r in rows))
+                self.assertEqual(rows[-1]["native_call_error_count"], 1)
+
+    def test_graph_record_failure_preserves_result_and_clears_parent_context(self):
+        fixture, trace = self.graph_wrapper_call(), self.worker_trace()
+        parent = SimpleNamespace(frontier_step_id="p", total_num_scheduled_tokens=8)
+        worker = SimpleNamespace(frontier_trace=trace)
+        original = trace.record
+        def record(kind, *args, **kwargs):
+            if kind == "runner_graph_execution":
+                raise ValueError("observer serialization")
+            original(kind, *args, **kwargs)
+        @module.FrontierTrace.on_worker_call
+        def execute_model(worker, scheduler_output):
+            return fixture.call()
+        with patch.object(trace, "record", side_effect=record), \
+                patch.object(module.logger, "info",
+                             side_effect=RuntimeError("logging")):
+            self.assertIs(execute_model(worker, parent), fixture.output)
+        self.assertEqual(trace.error, "ValueError")
+        before = bytes(trace.records)
+        fixture.call()
+        self.assertEqual(bytes(trace.records), before)
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertTrue(footer["host_evidence_incomplete"])
+
+    def test_graph_return_without_step_identity_keeps_parent_unknown(self):
+        fixture, trace = self.graph_wrapper_call(), self.worker_trace()
+        worker = SimpleNamespace(frontier_trace=trace)
+        parent = SimpleNamespace(frontier_step_id=None, total_num_scheduled_tokens=8)
+        @module.FrontierTrace.on_worker_call
+        def execute_model(worker, scheduler_output):
+            return fixture.call()
+        self.assertIs(execute_model(worker, parent), fixture.output)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        graph = next(r for r in rows if r["kind"] == "runner_graph_execution")
+        self.assertIsNone(graph["parent_id"])
+        self.assertIsNone(graph["step_id"])
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
+    def test_worker_end_record_failure_still_restores_graph_parent_context(self):
+        fixture, trace = self.graph_wrapper_call(), self.worker_trace()
+        parent = SimpleNamespace(frontier_step_id="p", total_num_scheduled_tokens=8)
+        worker = SimpleNamespace(frontier_trace=trace)
+        original = trace.record
+        def record(kind, *args, **kwargs):
+            if kind == "worker_end":
+                raise ValueError("end record")
+            original(kind, *args, **kwargs)
+        @module.FrontierTrace.on_worker_call
+        def execute_model(worker, scheduler_output):
+            return fixture.call()
+        with patch.object(trace, "record", side_effect=record), \
+                self.assertLogs(module.logger, "ERROR"):
+            self.assertIs(execute_model(worker, parent), fixture.output)
+        before = bytes(trace.records)
+        fixture.call()
+        self.assertEqual(bytes(trace.records), before)
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual(footer["pending_scopes"], 1)
+        self.assertTrue(footer["host_evidence_incomplete"])
+
+    def test_graph_capacity_drop_preserves_native_result_and_incomplete_footer(self):
+        fixture, trace = self.graph_wrapper_call(), self.worker_trace()
+        trace.capacity = 1
+        parent = SimpleNamespace(frontier_step_id="p", total_num_scheduled_tokens=8)
+        worker = SimpleNamespace(frontier_trace=trace)
+        @module.FrontierTrace.on_worker_call
+        def execute_model(worker, scheduler_output):
+            return fixture.call()
+        self.assertIs(execute_model(worker, parent), fixture.output)
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual([r["kind"] for r in rows], ["manifest", "footer"])
+        self.assertEqual((rows[-1]["drop_count"], rows[-1]["pending_scopes"]), (3, 1))
+        self.assertTrue(rows[-1]["host_evidence_incomplete"])
+
     def test_runner_clean_reads_nothing_and_pending_phase_stays_unknown(self):
         cls = module.FrontierTrace
         clean = SimpleNamespace(frontier_trace=None)

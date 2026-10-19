@@ -25,6 +25,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream, weak_ref_tensors
+from vllm.v1.frontier_trace import FrontierTrace
 
 logger = init_logger(__name__)
 
@@ -337,6 +338,9 @@ class CUDAGraphWrapper:
             entry.cudagraph = cudagraph
 
             compilation_counter.num_cudagraph_captured += 1
+            FrontierTrace.record_graph_execution(
+                self.runtime_mode, batch_descriptor, "capture"
+            )
 
             # important: we need to return the output, rather than
             # the weak ref of the output, so that pytorch can correctly
@@ -358,4 +362,7 @@ class CUDAGraphWrapper:
         # from pre-capture prefetches are satisfied.
         get_offloader().sync_prev_onload()
         entry.cudagraph.replay()
+        FrontierTrace.record_graph_execution(
+            self.runtime_mode, batch_descriptor, "replay"
+        )
         return entry.output
