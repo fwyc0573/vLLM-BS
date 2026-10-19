@@ -2459,6 +2459,96 @@ class TestFrontierTrace(unittest.TestCase):
             setattr(scheduler, name, namespace[name].__get__(scheduler))
         return scheduler, request, blocks, calls, metadata
 
+    def test_deferred_release_follows_actual_list_and_completed_fence(self):
+        faults = (None, "off", "enqueue_record", "enqueue_read", "enqueue_capacity",
+                  "return_record", "return_read", "return_capacity", "native")
+        for fault in faults:
+            with self.subTest(fault=fault):
+                trace = module.FrontierTrace(self.inputs, 0)
+                trace.capacity = 100000
+                error = RuntimeError("native free") if fault == "native" else None
+                scheduler, request, blocks, calls, _ = self.release_scheduler(
+                    None if fault == "off" else trace, native_error=error)
+                scheduler.processed_step_seq = 6
+                pool = scheduler.kv_cache_manager.block_pool
+                def observe(phase, operation):
+                    trace.capacity = (1 if fault == phase + "_capacity" else 100000)
+                    if fault == phase + "_read":
+                        del pool.num_gpu_blocks
+                    with patch.object(trace, "record", side_effect=(
+                            RuntimeError("observer") if fault == phase + "_record"
+                            else None), wraps=trace.record):
+                        operation()
+                    pool.num_gpu_blocks = 5
+                observe("enqueue", lambda: scheduler._free_blocks(request))
+                self.assertNotIn("p", scheduler.requests)
+                self.assertEqual(len(scheduler.deferred_frees), 1)
+                self.assertEqual(scheduler.deferred_frees[0][0], 7)
+                self.assertIs(scheduler.deferred_frees[0][1], blocks)
+                retained = fault not in ("off", "enqueue_record", "enqueue_read",
+                                         "enqueue_capacity")
+                self.assertEqual(len(trace.deferred_free_sources), int(retained))
+                if retained:
+                    self.assertIs(trace.deferred_free_sources[id(blocks)][0], blocks)
+                sequence = trace.sequence
+                scheduler._drain_deferred_frees()
+                self.assertEqual((calls, trace.sequence), ([], sequence))
+                scheduler.processed_step_seq = 7
+                if error is not None:
+                    with self.assertRaises(RuntimeError) as raised:
+                        scheduler._drain_deferred_frees()
+                    self.assertIs(raised.exception, error)
+                else:
+                    observe("return", scheduler._drain_deferred_frees)
+                self.assertEqual(calls, [list(reversed(blocks))])
+                self.assertEqual(len(scheduler.deferred_frees), 0)
+                self.assertEqual(len(trace.deferred_free_sources), int(bool(error)))
+                rows = list(map(json.loads, trace.records.splitlines()))
+                returned = [r for r in rows if r["phase"] == "returned"]
+                if fault in (None, "enqueue_record", "enqueue_read", "enqueue_capacity"):
+                    self.assertEqual(len(returned), 1)
+                    row = returned[0]
+                    self.assertEqual(row["request_id"], "p" if retained else None)
+                    self.assertEqual(row["enqueue_sequence"],
+                                     rows[0]["sequence"] if retained else None)
+                    self.assertEqual((row["block_list_id"], row["block_ids"],
+                                      row["block_ref_counts"], row["free_blocks"]),
+                                     (id(blocks), [2, 3], [0, 0], 4))
+                else:
+                    self.assertEqual(returned, [])
+                trace.close(error)
+                footer = json.loads(trace.path.read_text().splitlines()[-1])
+                self.assertEqual(footer["pending_deferred_frees"], int(bool(error)))
+                if fault not in (None, "off"):
+                    self.assertFalse(footer["engine_trace_complete"])
+
+    def test_unattributed_cow_list_cannot_consume_request_enqueue_identity(self):
+        trace = module.FrontierTrace(self.inputs, 0)
+        scheduler, request, blocks, calls, _ = self.release_scheduler(trace)
+        scheduler.processed_step_seq = 6
+        scheduler._free_blocks(request)
+        other = [SimpleNamespace(block_id=b.block_id, ref_cnt=1) for b in blocks]
+        scheduler.deferred_frees.appendleft((7, other))
+        scheduler.processed_step_seq = 7
+        scheduler._drain_deferred_frees()
+        rows = list(map(json.loads, trace.records.splitlines()))
+        self.assertEqual([r["request_id"] for r in rows], ["p", None, "p"])
+        self.assertIsNone(rows[1]["enqueue_sequence"])
+        self.assertEqual(rows[2]["enqueue_sequence"], rows[0]["sequence"])
+        self.assertNotEqual(rows[1]["block_list_id"], rows[2]["block_list_id"])
+        self.assertEqual(calls, [list(reversed(other)), list(reversed(blocks))])
+
+    def test_pending_deferred_list_prevents_complete_footer(self):
+        trace = module.FrontierTrace(self.inputs, 0)
+        scheduler, request, blocks, calls, _ = self.release_scheduler(trace)
+        scheduler.processed_step_seq = 6
+        scheduler._free_blocks(request)
+        trace.close()
+        footer = json.loads(trace.path.read_text().splitlines()[-1])
+        self.assertEqual(footer["pending_deferred_frees"], 1)
+        self.assertFalse(footer["engine_trace_complete"])
+        self.assertEqual(calls, [])
+
     def test_held_and_immediate_release_observe_actual_pool_return(self):
         faults = (None, "off", "record", "read", "capacity", "native")
         for delayed, fault in product((False, True), faults):

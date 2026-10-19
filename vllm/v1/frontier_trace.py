@@ -136,6 +136,7 @@ class FrontierTrace:
         self.nixl_sources = {}
         self.nixl_transfers = {}
         self.nixl_prepare_unobserved = False
+        self.deferred_free_sources = {}
 
     def record(self, kind: str, scheduler_output=None, **fields):
         """Encode under one byte cap and return this record's retained sequence."""
@@ -213,6 +214,39 @@ class FrontierTrace:
         except Exception as error:
             trace.error = type(error).__name__
             _log_info("Frontier scheduler observation failed: %s", trace.error)
+
+    @staticmethod
+    def record_deferred_free(scheduler, blocks, fence, *, request=None):
+        """Join the actual native list from a retained enqueue to its return."""
+        trace = getattr(scheduler, "frontier_trace", None)
+        if trace is None:
+            return
+        try:
+            with trace.record_lock:
+                key = id(blocks)
+                entry = trace.deferred_free_sources.pop(key, None)
+                pool = scheduler.kv_cache_manager.block_pool
+                sequence = trace.record(
+                    "scheduler_blocks", parent_id=None,
+                    phase="deferred" if request is not None else "returned",
+                    request_id=request.request_id if request is not None else
+                        entry[1] if entry is not None else None,
+                    enqueue_sequence=entry[2] if entry is not None else None,
+                    block_list_id=key, fence_seq=fence,
+                    block_ids=[b.block_id for b in blocks],
+                    block_ref_counts=[b.ref_cnt for b in blocks],
+                    sched_step_seq=scheduler.sched_step_seq,
+                    processed_step_seq=scheduler.processed_step_seq,
+                    local_engine_id=getattr(scheduler.connector, "engine_id", None),
+                    num_gpu_blocks=pool.num_gpu_blocks,
+                    free_blocks=pool.free_block_queue.num_free_blocks)
+                if request is not None and sequence is not None:
+                    trace.deferred_free_sources[key] = (
+                        blocks, request.request_id, sequence)
+        except Exception as error:
+            trace.deferred_free_sources.pop(id(blocks), None)
+            trace.error = type(error).__name__
+            _log_info("Frontier deferred-free observation failed: %s", trace.error)
 
     @staticmethod
     def begin_forward(runner, scheduler_output):
@@ -404,7 +438,9 @@ class FrontierTrace:
                           "native_error": None if normal else
                               type(native_error).__name__,
                           "engine_trace_complete":
-                              normal and not (self.drops or self.pending or self.error),
+                              normal and not (self.drops or self.pending or self.error
+                                              or self.deferred_free_sources),
+                          "pending_deferred_frees": len(self.deferred_free_sources),
                           "run_verified": False}
                 if self.manifest["coverage"] == "worker_host_transport_only":
                     footer.pop("engine_trace_complete")
