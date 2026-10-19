@@ -108,6 +108,18 @@ class FrontierTrace:
                          "diagnostic_sampling": None}
         self.manifest.update({key: inputs[key] for key in
                               ("config_id", "replica_id", "role", "expected_ranks")})
+        host_clock = {"error": None}
+        try:
+            clock = time.get_clock_info("monotonic")
+            host_clock.update(
+                implementation=clock.implementation, monotonic=clock.monotonic,
+                adjustable=clock.adjustable, resolution_seconds=clock.resolution)
+            host_clock["boot_id"] = Path(
+                "/proc/sys/kernel/random/boot_id").read_text().strip()
+            host_clock["time_namespace"] = os.readlink("/proc/self/ns/time")
+        except Exception as error:
+            host_clock["error"] = type(error).__name__
+        self.manifest["host_clock"] = host_clock
         self.path = Path(inputs["output_dir"]) / f"{instance}.jsonl"
         self.records = bytearray()
         self.sequence = self.steps = self.drops = self.pending = self.count = 0

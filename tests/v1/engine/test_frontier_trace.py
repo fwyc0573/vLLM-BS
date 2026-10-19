@@ -45,6 +45,37 @@ class TestFrontierTrace(unittest.TestCase):
                               sampling_parent_transport="v1_retained_scheduler_output")
         return trace
 
+    def test_host_clock_metadata_preserves_process_local_domain(self):
+        with patch.object(module.os, "readlink", return_value="time:[42]"):
+            trace = module.FrontierTrace(self.inputs, 0)
+        clock = trace.manifest["host_clock"]
+        self.assertIsNone(clock["error"])
+        self.assertEqual(clock["boot_id"], Path(
+            "/proc/sys/kernel/random/boot_id").read_text().strip())
+        self.assertEqual(clock["time_namespace"], "time:[42]")
+        info = module.time.get_clock_info("monotonic")
+        self.assertEqual(clock["implementation"], info.implementation)
+        self.assertEqual(clock["resolution_seconds"], info.resolution)
+        self.assertTrue(clock["monotonic"])
+        self.assertEqual(trace.identity["clock_domain"],
+                         trace.identity["process_instance"] + ":monotonic")
+        self.assertNotIn("offset", clock)
+        self.assertFalse(trace.manifest["rank_inventory_verified"])
+
+    def test_unavailable_clock_metadata_does_not_discard_observations(self):
+        with patch.object(module.os, "readlink", side_effect=OSError("denied")):
+            trace = module.FrontierTrace(self.inputs, 0)
+        self.assertEqual(trace.manifest["host_clock"]["error"], "OSError")
+        self.assertNotIn("time_namespace", trace.manifest["host_clock"])
+        self.assertEqual(trace.manifest["host_clock"]["boot_id"], Path(
+            "/proc/sys/kernel/random/boot_id").read_text().strip())
+        trace.record("clock_failure_witness")
+        trace.close()
+        rows = list(map(json.loads, trace.path.read_text().splitlines()))
+        self.assertEqual(rows[0]["host_clock"]["error"], "OSError")
+        self.assertEqual(rows[1]["kind"], "clock_failure_witness")
+        self.assertFalse(rows[-1]["run_verified"])
+
     def test_light_init_reports_selected_path_without_writing(self):
         with patch.dict(module.os.environ,
                         {"VLLM_FRONTIER_OBSERVER": json.dumps(self.inputs)},
