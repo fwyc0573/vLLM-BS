@@ -1367,11 +1367,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             layer.ffn.finalize_mega_moe_weights()
 
-    def finalize_mhc_broadcast_weights(self) -> None:
+    def finalize_mhc_broadcast_weights(self, *, only_if_missing: bool = False) -> None:
         if not get_pp_group().is_first_rank or self.start_layer >= self.end_layer:
             return
         layer = self.layers[self.start_layer]
-        if isinstance(layer, DeepseekV4DecoderLayer):
+        if isinstance(layer, DeepseekV4DecoderLayer) and (
+            not only_if_missing or layer.hc_attn_fn_broadcast is None
+        ):
             layer.hc_attn_fn_broadcast = (
                 layer.hc_attn_fn.detach()
                 .view(-1, layer.hc_mult, layer.hidden_size)
@@ -1542,6 +1544,9 @@ class DeepseekV4ForCausalLM(
         self.model.finalize_mega_moe_weights()
         self.model.finalize_mhc_broadcast_weights()
         return loaded_params
+
+    def process_weights_after_loading(self) -> None:
+        self.model.finalize_mhc_broadcast_weights(only_if_missing=True)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
