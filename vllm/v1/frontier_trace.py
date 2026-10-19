@@ -189,7 +189,8 @@ class FrontierTrace:
         try:
             pool = scheduler.kv_cache_manager.block_pool
             params = request.kv_transfer_params or {}
-            if phase == "request_free_begin":
+            if phase == "request_free_begin" or (
+                    phase == "remote_reservation" and fields["new_blocks"] is not None):
                 blocks = scheduler.kv_cache_manager.get_blocks(request.request_id)
                 fields.update(
                     block_ids=[[b.block_id for b in group] for group in blocks.blocks],

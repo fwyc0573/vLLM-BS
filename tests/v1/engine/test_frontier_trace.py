@@ -2325,8 +2325,9 @@ class TestFrontierTrace(unittest.TestCase):
             with self.subTest(fault=fault, allocated=allocated):
                 trace = module.FrontierTrace(self.inputs, 0)
                 trace.capacity = 1 if fault == "capacity" else 100000
-                blocks = (SimpleNamespace(blocks=([SimpleNamespace(block_id=2)], []))
-                          if allocated else None)
+                blocks = SimpleNamespace(blocks=([], [])) if allocated else None
+                owned = SimpleNamespace(blocks=([
+                    SimpleNamespace(block_id=2, ref_cnt=1)], []))
                 request = type("Request", (), {})()
                 request.__dict__.update(request_id="d", status=status.WAITING,
                     num_computed_tokens=0, kv_transfer_params=dict(
@@ -2346,6 +2347,7 @@ class TestFrontierTrace(unittest.TestCase):
                     connector=SimpleNamespace(engine_id="d-engine"),
                     kv_cache_manager=SimpleNamespace(
                         block_pool=object() if fault == "read" else pool,
+                        get_blocks=lambda request_id: owned,
                         allocate_slots=allocate),
                     sched_step_seq=7, processed_step_seq=6, running=[],
                     scheduler_reserve_full_isl=False, _inflight_prefills=set(),
@@ -2391,7 +2393,12 @@ class TestFrontierTrace(unittest.TestCase):
                         else ["remote_reservation"])
                     self.assertEqual(rows[0]["allocated"], allocated)
                     self.assertEqual(rows[0]["new_block_ids"],
-                                     [[2], []] if allocated else None)
+                                     [[], []] if allocated else None)
+                    if allocated:
+                        self.assertEqual(rows[0]["block_ids"], [[2], []])
+                        self.assertEqual(rows[0]["block_ref_counts"], [[1], []])
+                    else:
+                        self.assertNotIn("block_ids", rows[0])
                     self.assertEqual(rows[0]["free_blocks"], 3 if allocated else 4)
                     self.assertEqual(rows[0]["remote_request_id"], "p")
                     self.assertEqual(rows[0]["sched_step_seq"], 7)
