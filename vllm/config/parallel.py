@@ -339,6 +339,9 @@ class ParallelConfig:
     """Port of the coordination TCPStore. Can be set by the API server; workers
     connect as clients to exchange self-picked group ports at runtime."""
 
+    _stateless_dp_group_sequence: int = 0
+    """Local sequence for nonelastic engine-group rendezvous keys."""
+
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
@@ -600,6 +603,9 @@ class ParallelConfig:
         )
 
         key = "dp_master_port"
+        if not self.enable_elastic_ep:
+            key += f"/{self._stateless_dp_group_sequence}"
+            self._stateless_dp_group_sequence += 1
         if self.data_parallel_rank == 0:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.bind((self.data_parallel_master_ip, 0))
@@ -795,6 +801,7 @@ class ParallelConfig:
             "data_parallel_master_port",
             "_data_parallel_master_port_list",
             "_coord_store_port",
+            "_stateless_dp_group_sequence",
             "data_parallel_rpc_port",
             "rank",
             "master_addr",

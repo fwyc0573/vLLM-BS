@@ -179,7 +179,27 @@ class CoreEngineProcManager:
         # the config before each proc.start() works because the spawn method
         # pickles process args at start() time, sequentially per rank.
         user_assigned_gpu_ids = vllm_config.parallel_config.assigned_physical_gpu_ids
+        self._coord_store = None
         try:
+            parallel_config = vllm_config.parallel_config
+            if (
+                is_dp
+                and vllm_config.model_config.is_moe
+                and parallel_config.data_parallel_rank == 0
+                and parallel_config.data_parallel_rank_local is None
+                and not parallel_config.enable_elastic_ep
+            ):
+                from vllm.distributed.utils import create_tcp_store
+
+                # Keep the listener alive until the managed engines stop.
+                self._coord_store = create_tcp_store(
+                    parallel_config.data_parallel_master_ip,
+                    0,
+                    is_master=True,
+                    world_size=-1,
+                    wait_for_workers=False,
+                )
+                parallel_config._coord_store_port = self._coord_store.port
             for proc, local_dp_rank in zip(self.processes, local_dp_ranks):
                 # Populate the logical-to-physical GPU mapping in DP for
                 # platforms that cannot rely on
@@ -218,6 +238,7 @@ class CoreEngineProcManager:
         self.manager_stopped.set()
         if self._finalizer.detach() is not None:
             shutdown(self.processes, timeout=timeout)
+        self._coord_store = None
 
     def monitor_engine_liveness(self) -> None:
         """Monitor engine core process liveness."""
@@ -1338,6 +1359,7 @@ def wait_for_engine_startup(
                             "data_parallel_master_ip",
                             "data_parallel_master_port",
                             "_data_parallel_master_port_list",
+                            "_coord_store_port",
                             "data_parallel_size",
                         )
                     }

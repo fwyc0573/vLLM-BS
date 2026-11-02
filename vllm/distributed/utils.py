@@ -640,6 +640,7 @@ def stateless_init_torch_distributed_process_group(
             is_master=True,
             timeout=timeout,
             multi_tenant=True,
+            use_libuv=False,  # master_listen_fd requires the legacy TCPStore.
         )
     else:
         store, rank, world_size = next(
