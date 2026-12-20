@@ -79,7 +79,7 @@ black==24.10.0
     # via datamodel-code-generator
 blake3==1.0.9
     # via -r requirements/test/../common.txt
-blobfile==3.0.0
+blobfile==4.0.0
     # via -r requirements/test/cuda.in
 bm25s==0.2.13
     # via mteb
